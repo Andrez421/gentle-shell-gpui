@@ -300,12 +300,9 @@ pub fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Directed input only needs an X connection.
+/// Ok when the X server takes fake input (XTEST).
 pub fn input_ready() -> Result<(), String> {
-    connect().map(|_| ())
-}
-
-fn require_xtest(d: &Display) -> Result<(), String> {
+    let d = connect()?;
     let xtest = d
         .conn
         .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
@@ -321,7 +318,6 @@ fn require_xtest(d: &Display) -> Result<(), String> {
 /// there.
 pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     let d = connect()?;
-    require_xtest(&d)?;
     let id = w.id as u32;
     let active = d.atom("_NET_ACTIVE_WINDOW")?;
     // Source 2: a pager or tool acting for the user, which WMs obey.

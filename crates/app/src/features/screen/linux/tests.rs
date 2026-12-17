@@ -1,4 +1,4 @@
-use super::{Button, Display, Keyboard, Target, Window, background, connect, input_ready};
+use super::{Button, Display, Keyboard, Target, Window, background, connect};
 use gentle_core::screen::Op;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
@@ -68,7 +68,6 @@ fn background_input_on_xvfb() {
         (p.root_x, p.root_y, focus)
     };
     let before = desktop();
-    input_ready().unwrap();
     let click = Op::Click {
         window: w.id,
         x: 14.,
