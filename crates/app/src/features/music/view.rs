@@ -160,6 +160,16 @@ impl Music {
                         .child(language::text(cx, "music.spotify.waiting")),
                 )
             })
+            .when(self.spotify_login && self.login_url.is_some(), |d| {
+                d.child(
+                    ActionButton::new("music-spotify-reopen")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::ArrowUpRight))
+                        .label(language::text(cx, "music.spotify.reopen"))
+                        .on_click(cx.listener(|this, _, _, cx| this.reopen_spotify_login(cx))),
+                )
+            })
             .when_some(self.note.clone(), |d, (text, ok)| {
                 d.child(
                     div()

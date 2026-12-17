@@ -21,6 +21,8 @@ mod view;
 pub use view::title_button;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
@@ -208,6 +210,10 @@ pub struct Music {
     provider: Provider,
     spotify_connected: bool,
     spotify_login: bool,
+    login_cancel: Option<Arc<AtomicBool>>,
+    login_url: Option<String>,
+    login_seq: u64,
+    job_seq: u64,
     spotify_mood: String,
     _poll: Task<()>,
     _job: Task<()>,
@@ -270,6 +276,10 @@ impl Music {
             provider,
             spotify_connected,
             spotify_login: false,
+            login_cancel: None,
+            login_url: None,
+            login_seq: 0,
+            job_seq: 0,
             spotify_mood: String::new(),
             _poll: Task::ready(()),
             _job: Task::ready(()),
@@ -302,7 +312,9 @@ impl Music {
                     )
                     .await;
                 if this
-                    .update_in(cx, |this, window, cx| this.apply(result, window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.apply(provider, result, window, cx)
+                    })
                     .is_err()
                 {
                     return;
@@ -392,7 +404,18 @@ impl Music {
         self.state = None;
         self.note = None;
         self.job = None;
+        if let Some(cancel) = self.login_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.spotify_login = false;
+        self.login_url = None;
+        self.login_seq = self.login_seq.wrapping_add(1);
+        self._login = Task::ready(());
+        self.job_seq = self.job_seq.wrapping_add(1);
+        self.volume_in_flight = false;
+        self.volume_pending = None;
+        self.sliding = false;
+        self.volume_touched = None;
         self.spotify_mood.clear();
         self.spotify_connected = spotify::connected();
         match (previous, provider) {
@@ -437,14 +460,25 @@ impl Music {
             match spotify::start_login(&client_id, gentle_core::spotify::REDIRECT_URI) {
                 Ok(pair) => pair,
                 Err(error) => {
-                    self.note = Some((error, false));
+                    self.note = Some((
+                        format!(
+                            "{} {error}",
+                            language::text(cx, "music.spotify.error.listen")
+                        ),
+                        false,
+                    ));
                     cx.notify();
                     return;
                 }
             };
         cx.open_url(&url);
         self.spotify_login = true;
+        self.login_url = Some(url);
         self.note = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.login_cancel = Some(cancel.clone());
+        self.login_seq = self.login_seq.wrapping_add(1);
+        let seq = self.login_seq;
         cx.notify();
         self._login = cx.spawn(async move |this, cx| {
             let result = cx
@@ -454,13 +488,23 @@ impl Music {
                         return Err(RequestError::Spotify(SpotifyError::NotConnected));
                     };
                     login
-                        .wait(&spotify::Ureq, &path, gentle_core::spotify::now())
+                        .wait_until(
+                            &spotify::Ureq,
+                            &path,
+                            gentle_core::spotify::now(),
+                            Some(cancel),
+                        )
                         .map(|_| ())
                         .map_err(RequestError::Spotify)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.login_seq != seq || this.provider != Provider::Spotify {
+                    return;
+                }
                 this.spotify_login = false;
+                this.login_cancel = None;
+                this.login_url = None;
                 this.spotify_connected = spotify::connected();
                 match result {
                     Ok(()) => {
@@ -475,6 +519,14 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+
+    /// Open the pending Spotify consent URL again: the browser may have put
+    /// the tab on another workspace or behind another window.
+    fn reopen_spotify_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.login_url.clone() {
+            cx.open_url(&url);
+        }
     }
 
     /// Use the existing provider workflow, never a chat prompt.
@@ -522,10 +574,14 @@ impl Music {
 
     fn apply(
         &mut self,
+        provider: Provider,
         result: Result<Option<MusicState>, RequestError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if provider != self.provider {
+            return;
+        }
         let before = (self.state.is_some(), self.playing());
         let mut changed = false;
         match result {
@@ -601,7 +657,9 @@ impl Music {
                     )
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| this.apply(result, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.apply(provider, result, window, cx)
+            });
         })
         .detach();
     }
@@ -632,13 +690,16 @@ impl Music {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider {
+                    return;
+                }
                 this.volume_in_flight = false;
                 this.volume_touched = Some(Instant::now());
                 if this.volume_pending.is_some() {
                     // A newer value is waiting: this answer is already stale.
                     this.flush_volume(cx);
                 } else {
-                    this.apply(result, window, cx);
+                    this.apply(provider, result, window, cx);
                 }
             });
         })
@@ -753,6 +814,8 @@ impl Music {
             self.started_here = true;
         }
         let provider = self.provider;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
         let mood_on_success = match &job {
             Job::Composing(mood) | Job::Searching(mood) => Some(mood.clone()),
             Job::Starting => None,
@@ -781,6 +844,9 @@ impl Music {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
                 this.job = None;
                 this.note = match &result {
                     Ok(Some(state)) if note_on_success => Some((

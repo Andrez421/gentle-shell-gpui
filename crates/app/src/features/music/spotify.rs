@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -218,15 +219,25 @@ fn start_login_on(
 
 impl Login {
     /// Wait (up to 3 minutes) for the browser's callback, exchange its code
-    /// for a token and save it.
-    pub fn wait(
+    /// for a token and save it. Stops early (and releases the loopback
+    /// listener) once `cancel` is set, e.g. when the provider switches away.
+    pub fn wait_until(
         self,
         transport: &dyn Transport,
         token_path: &Path,
         now: i64,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Token, SpotifyError> {
         let deadline = Instant::now() + LOGIN_WAIT;
         loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(SpotifyError::Invalid(
+                    "Spotify sign-in was cancelled".into(),
+                ));
+            }
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     if let Some(token) = self.handle(stream, transport, token_path, now)? {
@@ -239,7 +250,7 @@ impl Login {
                             "timed out waiting for Spotify authorization".into(),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => {
                     return Err(SpotifyError::Network(format!(
@@ -986,6 +997,25 @@ mod tests {
     }
 
     #[test]
+    fn login_wait_stops_when_cancelled_and_releases_the_port() {
+        let path = temp_path("login-cancel");
+        let (_, login) = start_login_on("cid", sp::REDIRECT_URI, "127.0.0.1:0").unwrap();
+        let addr = login.listener.local_addr().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_wait = cancel.clone();
+        let fake = Fake::new(vec![]);
+        let result = std::thread::scope(|scope| {
+            let handle =
+                scope.spawn(move || login.wait_until(&fake, &path, 0, Some(cancel_for_wait)));
+            std::thread::sleep(Duration::from_millis(120));
+            cancel.store(true, Ordering::Relaxed);
+            handle.join().unwrap()
+        });
+        assert!(matches!(result, Err(SpotifyError::Invalid(_))));
+        TcpListener::bind(addr).expect("the listener is released after cancelling");
+    }
+
+    #[test]
     fn login_waits_for_the_loopback_callback_and_saves_the_token() {
         let path = temp_path("login");
         let fake = Fake::new(vec![reply(
@@ -999,7 +1029,8 @@ mod tests {
         let token = std::thread::scope(|scope| {
             let path_for_thread = path.clone();
             let transport = &fake;
-            let handle = scope.spawn(move || login.wait(transport, &path_for_thread, 1000));
+            let handle =
+                scope.spawn(move || login.wait_until(transport, &path_for_thread, 1000, None));
             let mut stream = TcpStream::connect(addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
