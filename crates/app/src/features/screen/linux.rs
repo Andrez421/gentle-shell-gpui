@@ -1,18 +1,24 @@
 //! `gentle-screen` on Linux: X11 (or XWayland) through x11rb. Windows are
 //! the window manager's client list, captures are the root window's pixels
-//! under a window (what a compositor shows), and input is XTEST.
+//! under a window (what a compositor shows), and input uses directed events
+//! or, only in the foreground, XTEST.
 
 use std::time::{Duration, Instant};
 
-use gentle_core::screen::{Button, Chord, Key, Window};
+use gentle_core::screen::{Button, Chord, Key, Modifiers, Op, Window, parse_keys};
 use image::RgbImage;
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{
-    self, Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-    ImageFormat, ImageOrder, MapState, StackMode,
+    self, Atom, AtomEnum, ButtonPressEvent, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, EventMask, ImageFormat, ImageOrder, KeyButMask, KeyPressEvent, MapState,
+    StackMode,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+
+#[cfg(test)]
+#[path = "linux/tests.rs"]
+mod tests;
 
 /// An X connection and its first screen's root window.
 struct Display {
@@ -294,9 +300,12 @@ pub fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Ok when the X server takes fake input (XTEST).
+/// Directed input only needs an X connection.
 pub fn input_ready() -> Result<(), String> {
-    let d = connect()?;
+    connect().map(|_| ())
+}
+
+fn require_xtest(d: &Display) -> Result<(), String> {
     let xtest = d
         .conn
         .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
@@ -312,6 +321,7 @@ pub fn input_ready() -> Result<(), String> {
 /// there.
 pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     let d = connect()?;
+    require_xtest(&d)?;
     let id = w.id as u32;
     let active = d.atom("_NET_ACTIVE_WINDOW")?;
     // Source 2: a pager or tool acting for the user, which WMs obey.
@@ -353,14 +363,160 @@ pub fn focus(w: &Window, point: Option<(f64, f64)>) -> Result<Window, String> {
     }
 }
 
-pub fn click(w: &Window, x_: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
+/// A directed SendEvent destination. Never propagate to a parent, follow
+/// focus, or deliver to another client listening on the same window.
+struct Target<'a> {
+    d: &'a Display,
+    id: xproto::Window,
+    pid: u32,
+    pid_atom: Atom,
+}
+
+impl<'a> Target<'a> {
+    fn new(d: &'a Display, w: &Window) -> Result<Self, String> {
+        let id = u32::try_from(w.id).map_err(x)?;
+        // SendEvent reserves 0 and 1 for PointerWindow and InputFocus.
+        if id <= 1 || id == d.root || w.pid == 0 {
+            return Err("invalid X11 input target".into());
+        }
+        Ok(Self {
+            d,
+            id,
+            pid: w.pid,
+            pid_atom: d.atom("_NET_WM_PID")?,
+        })
+    }
+
+    fn send(&self, event: impl Into<[u8; 32]>) -> Result<(), String> {
+        // XIDs can be recycled even between press and release. Recheck the
+        // launched window's PID for every event, without grabbing the server.
+        let owner = self
+            .d
+            .property(self.id, self.pid_atom, AtomEnum::CARDINAL)
+            .and_then(|p| p.value32()?.next());
+        if owner != Some(self.pid) {
+            return Err("the X11 window no longer belongs to the target process".into());
+        }
+        self.d
+            .conn
+            .send_event(false, self.id, EventMask::NO_EVENT, event.into())
+            .map_err(x)?
+            .check()
+            .map_err(x)
+    }
+
+    fn buttons(&self, x_: f64, y: f64, button: u8, count: u32) -> Result<(), String> {
+        let id = self.id;
+        let (event_x, event_y) = (x_.round() as i16, y.round() as i16);
+        let point = self
+            .d
+            .conn
+            .translate_coordinates(id, self.d.root, event_x, event_y)
+            .map_err(x)?
+            .reply()
+            .map_err(x)?;
+        // Ignore point.child: it can be an unrelated window covering the target.
+        let down = ButtonPressEvent {
+            response_type: xproto::BUTTON_PRESS_EVENT,
+            detail: button,
+            root: self.d.root,
+            event: id,
+            root_x: point.dst_x,
+            root_y: point.dst_y,
+            event_x,
+            event_y,
+            same_screen: point.same_screen,
+            ..Default::default()
+        };
+        let up = ButtonPressEvent {
+            response_type: xproto::BUTTON_RELEASE_EVENT,
+            // Button1Mask starts at bit 8. State precedes the event.
+            state: (1u16 << (7 + button)).into(),
+            ..down
+        };
+        for _ in 0..count {
+            self.send(down)?;
+            self.send(up)?;
+        }
+        Ok(())
+    }
+
+    fn tap(&self, code: u8, state: KeyButMask) -> Result<(), String> {
+        let down = KeyPressEvent {
+            response_type: xproto::KEY_PRESS_EVENT,
+            detail: code,
+            root: self.d.root,
+            event: self.id,
+            state,
+            same_screen: true,
+            ..Default::default()
+        };
+        self.send(down)?;
+        self.send(KeyPressEvent {
+            response_type: xproto::KEY_RELEASE_EVENT,
+            ..down
+        })
+    }
+}
+
+/// Directed synthetic events can be ignored by the recipient. Never retry
+/// through XTEST or change the server's keyboard mapping in this path.
+pub fn background(w: &Window, op: &Op) -> Result<(), String> {
     let d = connect()?;
-    d.move_to(w, x_, y)?;
-    let button = match button {
+    let target = Target::new(&d, w)?;
+    let taps = match op {
+        Op::Click {
+            x,
+            y,
+            button,
+            count,
+            ..
+        } => {
+            return target.buttons(*x, *y, button_number(*button), u32::from((*count).max(1)));
+        }
+        Op::Scroll { dy, .. } => {
+            let (x, y) = op.point(w.width, w.height).ok_or("missing scroll point")?;
+            let (button, count) = wheel(*dy);
+            return target.buttons(x, y, button, count);
+        }
+        Op::Type { text, .. } => {
+            let keyboard = Keyboard::load(&d)?;
+            text.chars()
+                .map(|c| keyboard.resolve(text_keysym(c), Modifiers::default()))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Op::Key { keys, .. } => {
+            let keyboard = Keyboard::load(&d)?;
+            parse_keys(keys)?
+                .into_iter()
+                .map(|c| keyboard.resolve(keysym(c.key), c.modifiers))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        _ => return Err("expected an input operation".into()),
+    };
+    // Resolve the entire sequence before sending even the first key.
+    taps.into_iter()
+        .try_for_each(|(code, state)| target.tap(code, state))
+}
+
+fn button_number(button: Button) -> u8 {
+    match button {
         Button::Left => 1,
         Button::Middle => 2,
         Button::Right => 3,
-    };
+    }
+}
+
+fn wheel(dy: f64) -> (u8, u32) {
+    let button = if dy < 0. { 4 } else { 5 };
+    let notches = (dy.abs() / 100.).round().max(1.) as u32;
+    (button, notches)
+}
+
+pub fn click(w: &Window, x_: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
+    let d = connect()?;
+    d.move_to(w, x_, y)?;
+    let button = button_number(button);
     for _ in 0..count.max(1) {
         d.button(button)?;
     }
@@ -371,8 +527,7 @@ pub fn click(w: &Window, x_: f64, y: f64, button: Button, count: u8) -> Result<(
 pub fn scroll(w: &Window, x_: f64, y: f64, dy: f64) -> Result<(), String> {
     let d = connect()?;
     d.move_to(w, x_, y)?;
-    let button = if dy < 0. { 4 } else { 5 };
-    let notches = (dy.abs() / 100.).round().max(1.) as u32;
+    let (button, notches) = wheel(dy);
     for _ in 0..notches {
         d.button(button)?;
     }
@@ -386,14 +541,7 @@ pub fn scroll(w: &Window, x_: f64, y: f64, dy: f64) -> Result<(), String> {
 pub fn type_text(_: &Window, text: &str, _per_key: bool) -> Result<(), String> {
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
-    let syms: Vec<u32> = text
-        .chars()
-        .map(|c| match c {
-            '\n' | '\r' => 0xff0d,
-            '\t' => 0xff09,
-            c => char_keysym(c),
-        })
-        .collect();
+    let syms: Vec<u32> = text.chars().map(text_keysym).collect();
     let mut rest = syms.as_slice();
     while let Some(&sym) = rest.first() {
         if keyboard.find(sym).is_some() {
@@ -431,7 +579,16 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
             held.push(code);
         }
     }
-    let sym = match chord.key {
+    let tapped = keyboard.tap(&d, keysym(chord.key), m.shift);
+    for code in held.into_iter().rev() {
+        d.press(code, false)?;
+    }
+    tapped?;
+    d.sync()
+}
+
+fn keysym(key: Key) -> u32 {
+    match key {
         Key::Char(c) => char_keysym(c),
         Key::Enter => 0xff0d,
         Key::Tab => 0xff09,
@@ -448,13 +605,15 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
         Key::PageUp => 0xff55,
         Key::PageDown => 0xff56,
         Key::F(n) => 0xffbe + u32::from(n.max(1)) - 1,
-    };
-    let tapped = keyboard.tap(&d, sym, m.shift);
-    for code in held.into_iter().rev() {
-        d.press(code, false)?;
     }
-    tapped?;
-    d.sync()
+}
+
+fn text_keysym(c: char) -> u32 {
+    match c {
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
+        c => char_keysym(c),
+    }
 }
 
 const SHIFT_L: u32 = 0xffe1;
@@ -503,6 +662,25 @@ impl Keyboard {
                 .position(|row| row.get(level) == Some(&sym))
                 .map(|i| (self.first + i as u8, level == 1))
         })
+    }
+
+    /// Encode modifiers in the event, not as changes to the real keyboard.
+    fn resolve(&self, sym: u32, m: Modifiers) -> Result<(u8, KeyButMask), String> {
+        let (code, shift) = self.find(sym).ok_or_else(|| {
+            format!("the X11 keyboard has no key for keysym 0x{sym:x} in the background")
+        })?;
+        let mut state = KeyButMask::default();
+        for (on, mask) in [
+            (m.cmd, KeyButMask::MOD4),
+            (m.ctrl, KeyButMask::CONTROL),
+            (m.alt, KeyButMask::MOD1),
+            (m.shift || shift, KeyButMask::SHIFT),
+        ] {
+            if on {
+                state |= mask;
+            }
+        }
+        Ok((code, state))
     }
 
     /// Keycodes with no keysyms, free to borrow (the highest first).

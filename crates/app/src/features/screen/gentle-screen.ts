@@ -47,7 +47,7 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"type sends text in chunks; per_key: true sends one key event per character, for an app that only takes the first character of what you type. " +
 			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. " +
 			"On macOS input reaches the app in the background when it can (a control pressed or a text field focused through Accessibility, keys without cmd sent to the app, a scroll bar moved): the user's pointer and front app stay. Otherwise (cmd shortcuts, right or double clicks, a canvas or editor, no scroll bar) it brings the app to the front and moves the pointer. " +
-			"Windows sends events directly to the window without moving the pointer or requesting focus. Apps may ignore events. Never retry in the foreground without the user's explicit permission. " +
+			"Windows and Linux (X11/XWayland) send events directly to the window without moving the pointer or requesting focus. Apps may ignore events. Never retry in the foreground without the user's explicit permission. " +
 			"Each input answer says which: mode 'background' or 'foreground'. foreground: true always takes the front path. If the launched app can't be brought to the front, foreground input fails. Check each step with a screenshot (screenshot: true on the input itself).",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),

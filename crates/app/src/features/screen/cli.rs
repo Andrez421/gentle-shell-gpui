@@ -193,14 +193,9 @@ fn background(w: &Window, op: &Op) -> Result<bool, String> {
 }
 
 /// Never retry directed input through the global keyboard or pointer.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn background(w: &Window, op: &Op) -> Result<bool, String> {
     native::background(w, op).map(|()| true)
-}
-
-#[cfg(target_os = "linux")]
-fn background(_: &Window, _: &Op) -> Result<bool, String> {
-    Ok(false)
 }
 
 /// The op through the front (its app brought forward first): events at the

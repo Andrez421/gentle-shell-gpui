@@ -520,7 +520,7 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. Windows sends background events
+`launch` started. Windows and Linux (X11/XWayland) send background events
 without moving your pointer or asking for focus. Apps can ignore events;
 there is no automatic foreground retry. On macOS input runs in the background when it
 can (your pointer and front app stay), else brings it to the front and
