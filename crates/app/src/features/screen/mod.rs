@@ -18,8 +18,8 @@
 //!   answering the window as it is then;
 //!   then `click`, `type_text`, `key`, `scroll` with window-relative
 //!   coordinates: the foreground path.
-//! - `background(&Window, &Op)` (macOS only): the input op without bringing
-//!   its app forward or moving the pointer, or `false` when it can't.
+//! - `background(&Window, &Op)`: dispatch without requesting focus or moving
+//!   the pointer. Only macOS can return `false` to request a foreground retry.
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;

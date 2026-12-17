@@ -2,7 +2,7 @@
 //! operations a `gentle-screen` command (or the `screen` tool) asks for —
 //! launch an app, list windows, capture one, click, type and press keys in
 //! it — how its command line reads, how a key chord is named, and which
-//! path input takes on macOS (in the background or through the front). The
+//! path input takes (in the background or through the front). The
 //! app runs them through the OS (`features/screen`); this module only reads,
 //! decides and words them.
 //!
@@ -367,8 +367,7 @@ pub fn parse_keys(keys: &str) -> Result<Vec<Chord>, String> {
 /// The path an input op took, in its answer. `background`: Accessibility or
 /// events posted to the app's process, with the app left behind and the
 /// user's pointer where it was. `foreground`: the app brought to the front
-/// and events at the window's place (the pointer moves), as on Windows and
-/// Linux always.
+/// and events at the window's place (the pointer moves).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -521,7 +520,9 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. On macOS input reaches the app in the background when it
+`launch` started. Windows sends background events
+without moving your pointer or asking for focus. Apps can ignore events;
+there is no automatic foreground retry. On macOS input runs in the background when it
 can (your pointer and front app stay), else brings it to the front and
 moves the pointer; each answer says which: \"mode\": \"background\" or
 \"foreground\". --foreground always brings it to the front. --screenshot

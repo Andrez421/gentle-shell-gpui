@@ -116,9 +116,8 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started: in
-/// the background when the OS can (macOS), else through the front. The
-/// answer's `mode` says which.
+/// Operate on a window of an app `launch` started. Only macOS may fall
+/// back to the foreground without an explicit request.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
     let screenshot = op.wants_screenshot();
@@ -193,8 +192,13 @@ fn background(w: &Window, op: &Op) -> Result<bool, String> {
     native::background(w, op)
 }
 
-/// Windows and Linux have no background path.
-#[cfg(not(target_os = "macos"))]
+/// Never retry directed input through the global keyboard or pointer.
+#[cfg(windows)]
+fn background(w: &Window, op: &Op) -> Result<bool, String> {
+    native::background(w, op).map(|()| true)
+}
+
+#[cfg(target_os = "linux")]
 fn background(_: &Window, _: &Op) -> Result<bool, String> {
     Ok(false)
 }

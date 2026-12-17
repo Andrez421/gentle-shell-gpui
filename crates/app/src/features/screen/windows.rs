@@ -1,6 +1,15 @@
 //! `gentle-screen` on Windows: windows through `EnumWindows` and DWM,
-//! pictures through `PrintWindow` and GDI, input through `SendInput`. The
-//! process is per-monitor DPI aware, so every coordinate is physical pixels.
+//! pictures through `PrintWindow` and GDI, directed window messages for
+//! background input and `SendInput` for foreground input. The process is
+//! per-monitor DPI aware, so every coordinate is physical pixels.
+
+#[path = "windows_background.rs"]
+mod background;
+pub use background::input as background;
+
+#[cfg(test)]
+#[path = "windows/tests.rs"]
+mod tests;
 
 use std::path::Path;
 use std::sync::Once;
