@@ -7,6 +7,7 @@ use gentle_core::spotify::Provider;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -458,76 +459,83 @@ impl Music {
                         .child(language::text(cx, "music.spotify.playlist.hint")),
                 )
                 .child(
-                    v_flex()
-                        .id("spotify-playlist-tracks")
-                        .w_full()
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.playlist_scroll)
-                        .gap_0p5()
-                        .children(self.spotify_tracks.iter().take(100).enumerate().map(
-                            |(index, track)| {
-                                let up = index > 0;
-                                let down = index + 1 < self.spotify_tracks.len();
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .id(("spotify-track", index))
-                                            .role(Role::Button)
-                                            .aria_label(track.name.clone())
-                                            .flex_1()
+                    div()
+                        .relative()
+                        .child(
+                            v_flex()
+                                .id("spotify-playlist-tracks")
+                                .w_full()
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.playlist_scroll)
+                                .gap_0p5()
+                                .children(self.spotify_tracks.iter().take(100).enumerate().map(
+                                    |(index, track)| {
+                                        let up = index > 0;
+                                        let down = index + 1 < self.spotify_tracks.len();
+                                        h_flex()
+                                            .w_full()
                                             .min_w_0()
-                                            .px_1()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(ui::surface_hover()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.play_spotify_track(index, cx);
-                                            }))
+                                            .gap_1()
+                                            .items_center()
                                             .child(
-                                                v_flex()
+                                                div()
+                                                    .id(("spotify-track", index))
+                                                    .role(Role::Button)
+                                                    .aria_label(track.name.clone())
+                                                    .flex_1()
                                                     .min_w_0()
+                                                    .px_1()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.bg(ui::surface_hover()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.play_spotify_track(index, cx);
+                                                    }))
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(ui::fg())
-                                                            .truncate()
-                                                            .child(track.name.clone()),
-                                                    )
-                                                    .when(!track.artists.is_empty(), |d| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(ui::muted())
-                                                                .truncate()
-                                                                .child(track.artists.clone()),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                    .child(playlist_move_button(
-                                        "spotify-track-up",
-                                        index,
-                                        up,
-                                        IconName::ArrowUp,
-                                        cx,
-                                        -1,
-                                    ))
-                                    .child(playlist_move_button(
-                                        "spotify-track-down",
-                                        index,
-                                        down,
-                                        IconName::ArrowDown,
-                                        cx,
-                                        1,
-                                    ))
-                            },
-                        )),
+                                                        v_flex()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(ui::fg())
+                                                                    .truncate()
+                                                                    .child(track.name.clone()),
+                                                            )
+                                                            .when(!track.artists.is_empty(), |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(ui::muted())
+                                                                        .truncate()
+                                                                        .child(
+                                                                            track.artists.clone(),
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(playlist_move_button(
+                                                "spotify-track-up",
+                                                index,
+                                                up,
+                                                IconName::ArrowUp,
+                                                cx,
+                                                -1,
+                                            ))
+                                            .child(playlist_move_button(
+                                                "spotify-track-down",
+                                                index,
+                                                down,
+                                                IconName::ArrowDown,
+                                                cx,
+                                                1,
+                                            ))
+                                    },
+                                )),
+                        )
+                        .vertical_scrollbar(&self.playlist_scroll),
                 )
             })
     }

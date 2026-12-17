@@ -294,7 +294,7 @@ impl Music {
             job_seq: 0,
             spotify_playlists: Vec::new(),
             spotify_tracks: Vec::new(),
-            playlist_open: true,
+            playlist_open: false,
             spotify_list_auto: false,
             spotify_list_live: false,
             spotify_list_refreshing: false,
@@ -437,7 +437,7 @@ impl Music {
         self.volume_touched = None;
         self.spotify_playlists.clear();
         self.spotify_tracks.clear();
-        self.playlist_open = true;
+        self.playlist_open = false;
         self.spotify_list_auto = false;
         self.spotify_list_live = false;
         self.spotify_list_refreshing = false;
@@ -727,7 +727,6 @@ impl Music {
                 } else if this.spotify_tracks.is_empty() {
                     this.spotify_tracks = tracks;
                     this.spotify_list_live = true;
-                    this.playlist_open = true;
                     cx.notify();
                 }
             });
@@ -906,6 +905,7 @@ impl Music {
         }
         let provider = self.provider;
         self.spotify_playlists.clear();
+        self.playlist_open = false;
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         self.job = Some(Job::Searching(query.clone()));
@@ -963,7 +963,7 @@ impl Music {
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         self.spotify_tracks.clear();
-        self.playlist_open = true;
+        self.playlist_open = false;
         self.spotify_list_auto = true;
         self.spotify_list_live = false;
         self.job = Some(Job::OpeningPlaylist(name.clone()));
@@ -988,7 +988,7 @@ impl Music {
                 match result {
                     Ok((tracks, state)) => {
                         this.spotify_tracks = tracks;
-                        this.playlist_open = true;
+                        this.playlist_open = false;
                         this.spotify_list_auto = true;
                         this.spotify_list_live = false;
                         this.apply(provider, Ok(state), window, cx);
@@ -1019,6 +1019,7 @@ impl Music {
         let provider = self.provider;
         let tracks = self.spotify_tracks.clone();
         let track_name = tracks[index].name.clone();
+        self.playlist_open = false;
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         self.job = Some(Job::OpeningPlaylist(track_name));
