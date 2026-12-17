@@ -465,6 +465,7 @@ impl Music {
                             v_flex()
                                 .id("spotify-playlist-tracks")
                                 .w_full()
+                                .pr_1()
                                 .max_h(px(220.))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.playlist_scroll)
@@ -632,7 +633,7 @@ fn playlist_move_button(
                 "music.spotify.playlist.move_down"
             },
         ))
-        .size(px(22.))
+        .size(px(20.))
         .flex_none()
         .flex()
         .items_center()
