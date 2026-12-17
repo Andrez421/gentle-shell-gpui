@@ -399,6 +399,148 @@ impl Music {
             .when(!self.spotify_playlists.is_empty(), |d| {
                 d.child(self.render_spotify_playlists(cx))
             })
+            .when(
+                self.spotify_playlists.is_empty() && !self.spotify_tracks.is_empty(),
+                |d| d.child(self.render_spotify_playlist(cx)),
+            )
+    }
+
+    /// The ordered songs of the playlist being played: header with a
+    /// show/hide toggle, a hint, and the reorderable rows.
+    fn render_spotify_playlist(&self, cx: &mut Context<Self>) -> Div {
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg())
+                            .truncate()
+                            .child(format!(
+                                "{} ({})",
+                                language::text(cx, "music.spotify.playlist.title"),
+                                self.spotify_tracks.len()
+                            )),
+                    )
+                    .when(!self.spotify_playlist.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .truncate()
+                                .child(self.spotify_playlist.clone()),
+                        )
+                    }),
+            )
+            .child(
+                ActionButton::new("music-playlist-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if self.playlist_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    }))
+                    .label(language::text(
+                        cx,
+                        if self.playlist_open {
+                            "music.spotify.playlist.hide"
+                        } else {
+                            "music.spotify.playlist.show"
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_playlist(cx))),
+            );
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(header)
+            .when(self.playlist_open, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::faint())
+                        .child(language::text(cx, "music.spotify.playlist.hint")),
+                )
+                .child(
+                    v_flex()
+                        .id("spotify-playlist-tracks")
+                        .w_full()
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .gap_0p5()
+                        .children(self.spotify_tracks.iter().take(100).enumerate().map(
+                            |(index, track)| {
+                                let up = index > 0;
+                                let down = index + 1 < self.spotify_tracks.len();
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(("spotify-track", index))
+                                            .role(Role::Button)
+                                            .aria_label(track.name.clone())
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_1()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(ui::surface_hover()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.play_spotify_track(index, cx);
+                                            }))
+                                            .child(
+                                                v_flex()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(ui::fg())
+                                                            .truncate()
+                                                            .child(track.name.clone()),
+                                                    )
+                                                    .when(!track.artists.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(ui::muted())
+                                                                .truncate()
+                                                                .child(track.artists.clone()),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(playlist_move_button(
+                                        "spotify-track-up",
+                                        index,
+                                        up,
+                                        IconName::ArrowUp,
+                                        cx,
+                                        -1,
+                                    ))
+                                    .child(playlist_move_button(
+                                        "spotify-track-down",
+                                        index,
+                                        down,
+                                        IconName::ArrowDown,
+                                        cx,
+                                        1,
+                                    ))
+                            },
+                        )),
+                )
+            })
     }
 
     /// The Spotify playlist results under the search field; clicking one
@@ -472,6 +614,42 @@ impl Render for Music {
                 d.child(self.render_spotify_attribution(cx))
             })
     }
+}
+
+fn playlist_move_button(
+    prefix: &'static str,
+    index: usize,
+    enabled: bool,
+    icon: IconName,
+    cx: &mut Context<Music>,
+    delta: isize,
+) -> impl IntoElement {
+    div()
+        .id((prefix, index))
+        .role(Role::Button)
+        .aria_label(language::text(
+            cx,
+            if delta < 0 {
+                "music.spotify.playlist.move_up"
+            } else {
+                "music.spotify.playlist.move_down"
+            },
+        ))
+        .size(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(|d| d.bg(ui::surface_hover()))
+        })
+        .text_color(ui::muted())
+        .opacity(if enabled { 1. } else { 0.25 })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.move_spotify_track(index, delta, cx);
+        }))
+        .child(Icon::new(icon).xsmall())
 }
 
 /// The title bar's ♪ button, once gentle-stream is installed. It wears a

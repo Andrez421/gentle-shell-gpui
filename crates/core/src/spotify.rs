@@ -27,8 +27,12 @@ pub const CALLBACK_PATH: &str = "/callback";
 pub const AUTH_URL: &str = "https://accounts.spotify.com/authorize";
 pub const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 pub const API_BASE: &str = "https://api.spotify.com/v1";
-/// The only scopes the app needs: read playback state and control playback.
-pub const SCOPES: &str = "user-read-playback-state user-modify-playback-state";
+/// The scopes the app needs: playback state, playback control and reading
+/// the items of a playlist for the ordered song list.
+pub const SCOPES: &str =
+    "user-read-playback-state user-modify-playback-state playlist-read-private";
+/// The scope `GET /playlists/{id}/items` needs.
+pub const PLAYLIST_SCOPE: &str = "playlist-read-private";
 
 /// Which player the Music panel talks to; saved in `settings.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +80,13 @@ impl Token {
     /// Refresh this long before the token actually expires.
     pub fn is_expired(&self, now: i64) -> bool {
         self.expires_at <= now + 60
+    }
+
+    /// Whether this token was granted `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scope
+            .split_whitespace()
+            .any(|granted| granted == scope)
     }
 
     /// Parse a token endpoint answer. A refresh answer may omit
@@ -145,6 +156,14 @@ pub struct Playlist {
     pub name: String,
     pub uri: String,
     pub owner: String,
+}
+
+/// One track of a playlist, for the ordered playback list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub name: String,
+    pub artists: String,
+    pub uri: String,
 }
 
 /// Why a Spotify request failed, classified from the HTTP answer.
@@ -299,6 +318,50 @@ pub fn pick_device_for<'a>(devices: &'a [Device], preferred: Option<&str>) -> Op
 /// [`pick_device_for`] without a preferred local name.
 pub fn pick_device(devices: &[Device]) -> Option<&Device> {
     pick_device_for(devices, None)
+}
+
+/// The playlist id inside a `spotify:playlist:<id>` URI.
+pub fn playlist_id(uri: &str) -> Option<&str> {
+    uri.strip_prefix("spotify:playlist:")
+        .filter(|id| !id.is_empty())
+}
+
+/// Parse the tracks of a playlist from `GET /playlists/{id}/items`: entries
+/// carry the track under `item` (or the deprecated `track`), skipping local
+/// files and entries without a name or URI.
+pub fn parse_playlist_items(json: &str) -> Result<Vec<Track>, SpotifyError> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| SpotifyError::Invalid(format!("invalid playlist response: {error}")))?;
+    let items = value["items"].as_array();
+    Ok(items
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            if entry["is_local"].as_bool().unwrap_or(false) {
+                return None;
+            }
+            let track = [&entry["item"], &entry["track"]]
+                .into_iter()
+                .find(|track| track.is_object())?;
+            let name = track["name"].as_str().filter(|name| !name.is_empty())?;
+            let uri = track["uri"].as_str().filter(|uri| !uri.is_empty())?;
+            let artists = track["artists"]
+                .as_array()
+                .map(|artists| {
+                    artists
+                        .iter()
+                        .filter_map(|artist| artist["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            Some(Track {
+                name: name.to_string(),
+                artists,
+                uri: uri.to_string(),
+            })
+        })
+        .collect())
 }
 
 /// Parse every playlist a search returns that has a URI, in API order.
@@ -463,8 +526,9 @@ mod tests {
         assert_eq!(REDIRECT_URI, "http://127.0.0.1:8888/callback");
         assert_eq!(
             SCOPES,
-            "user-read-playback-state user-modify-playback-state"
+            "user-read-playback-state user-modify-playback-state playlist-read-private"
         );
+        assert_eq!(PLAYLIST_SCOPE, "playlist-read-private");
     }
 
     #[test]
@@ -592,6 +656,47 @@ mod tests {
             Some("local")
         );
         assert_eq!(pick_device(&devices).map(|d| d.id.as_str()), Some("local"));
+    }
+
+    #[test]
+    fn playlist_id_and_items_parse_tracks() {
+        assert_eq!(playlist_id("spotify:playlist:p1"), Some("p1"));
+        assert_eq!(playlist_id("spotify:album:a"), None);
+        assert_eq!(playlist_id("spotify:playlist:"), None);
+        let json = r#"{"items":[{"is_local":false,"item":{"name":"Song A","uri":"spotify:track:a","artists":[{"name":"X"},{"name":"Y"}]}},{"is_local":true,"item":{"name":"Local","uri":"spotify:local:x"}},{"track":{"name":"Song B","uri":"spotify:track:b","artists":[]}},{"item":null}]}"#;
+        assert_eq!(
+            parse_playlist_items(json).unwrap(),
+            vec![
+                Track {
+                    name: "Song A".into(),
+                    artists: "X, Y".into(),
+                    uri: "spotify:track:a".into(),
+                },
+                Track {
+                    name: "Song B".into(),
+                    artists: String::new(),
+                    uri: "spotify:track:b".into(),
+                },
+            ]
+        );
+        assert!(matches!(
+            parse_playlist_items("not json"),
+            Err(SpotifyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn token_knows_its_scopes() {
+        let mut token = Token {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 4600,
+            scope: "user-read-playback-state".into(),
+        };
+        assert!(!token.has_scope("user-modify-playback-state"));
+        assert!(token.has_scope("user-read-playback-state"));
+        token.scope = format!("{} {PLAYLIST_SCOPE}", token.scope);
+        assert!(token.has_scope(PLAYLIST_SCOPE));
     }
 
     #[test]

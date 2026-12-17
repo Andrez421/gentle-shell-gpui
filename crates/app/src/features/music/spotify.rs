@@ -602,8 +602,29 @@ impl Service<'_> {
         Ok(playlists)
     }
 
-    pub fn play_context(&self, uri: &str, now: i64) -> Result<(), SpotifyError> {
-        let body = serde_json::json!({ "context_uri": uri }).to_string();
+    pub fn playlist_items(
+        &self,
+        playlist_id: &str,
+        limit: u8,
+        now: i64,
+    ) -> Result<Vec<sp::Track>, SpotifyError> {
+        let limit = limit.clamp(1, 100).to_string();
+        let path = format!("/playlists/{playlist_id}/items");
+        let response = self.request(
+            "GET",
+            &sp::api_url(&path, &[("limit", &limit)]),
+            None,
+            None,
+            now,
+        )?;
+        sp::parse_playlist_items(&response.body)
+    }
+
+    fn play_uris(&self, uris: &[String], now: i64) -> Result<(), SpotifyError> {
+        if uris.is_empty() {
+            return Err(SpotifyError::Invalid("no track to play".into()));
+        }
+        let body = serde_json::json!({ "uris": uris }).to_string();
         self.play_anywhere(Some(&body), now)
     }
 }
@@ -628,6 +649,76 @@ pub fn search_playlists(
         transport,
     };
     service.search_playlists(query, SEARCH_LIMIT, now)
+}
+
+/// Fetch the first 100 tracks of a playlist and start playing them in that
+/// order on the preferred device (this computer's Spotify when available).
+pub fn open_playlist(
+    playlist_uri: &str,
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<(Vec<sp::Track>, Option<MusicState>), SpotifyError> {
+    let id = sp::playlist_id(playlist_uri)
+        .ok_or_else(|| SpotifyError::Invalid("expected a Spotify playlist URI".into()))?;
+    let token = load_token(token_path).ok_or(SpotifyError::NotConnected)?;
+    if !token.has_scope(sp::PLAYLIST_SCOPE) {
+        delete_token(token_path);
+        return Err(SpotifyError::Unauthorized);
+    }
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    let tracks = match service.playlist_items(id, 100, now) {
+        Ok(tracks) => tracks,
+        Err(SpotifyError::NotFound(_)) => {
+            // Spotify-owned editorial playlists answer 404 on /items; play
+            // the context as before so music still starts, without a list.
+            let body = serde_json::json!({ "context_uri": playlist_uri }).to_string();
+            service.play_anywhere(Some(&body), now)?;
+            return Ok((Vec::new(), service.status(now)?));
+        }
+        Err(error) => return Err(error),
+    };
+    if tracks.is_empty() {
+        return Err(SpotifyError::Invalid(
+            "the playlist has no playable tracks".into(),
+        ));
+    }
+    let uris: Vec<String> = tracks.iter().map(|track| track.uri.clone()).collect();
+    service.play_uris(&uris, now)?;
+    let state = service.status(now)?;
+    Ok((tracks, state))
+}
+
+/// Play `tracks` from `start` in this order, the order the panel's playlist
+/// list shows.
+pub fn play_tracks(
+    tracks: &[sp::Track],
+    start: usize,
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<Option<MusicState>, SpotifyError> {
+    let uris: Vec<String> = tracks
+        .iter()
+        .skip(start)
+        .take(100)
+        .map(|track| track.uri.clone())
+        .collect();
+    if uris.is_empty() {
+        return Err(SpotifyError::Invalid("no track to play".into()));
+    }
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    service.play_uris(&uris, now)?;
+    let state = service.status(now)?;
+    Ok(state)
 }
 
 /// Run one Music action against Spotify, answering like `gentle-stream ctl`:
@@ -659,16 +750,6 @@ pub fn run_action(
         "next" => service.next(now),
         "toggle" => service.toggle(now),
         "volume" => parse_volume(value).and_then(|percent| service.volume(percent, now)),
-        "play_playlist" => {
-            let uri = value.unwrap_or("").trim();
-            if !uri.starts_with("spotify:") {
-                Err(SpotifyError::Invalid(
-                    "expected a Spotify playlist URI".into(),
-                ))
-            } else {
-                service.play_context(uri, now)
-            }
-        }
         other => Err(SpotifyError::Invalid(format!(
             "unknown Spotify action: {other}"
         ))),
@@ -742,7 +823,7 @@ mod tests {
             access_token: "token".into(),
             refresh_token: "refresh".into(),
             expires_at,
-            scope: String::new(),
+            scope: sp::SCOPES.into(),
         }
     }
 
@@ -1002,13 +1083,33 @@ mod tests {
     }
 
     #[test]
-    fn search_lists_playlists_and_play_playlist_plays_the_chosen_one() {
-        let path = temp_path("playlists");
+    fn search_lists_playlists() {
+        let path = temp_path("playlists-search");
+        save_token(&path, &token(99999)).unwrap();
+        let fake = Fake::new(vec![reply(
+            200,
+            r#"{"playlists":{"items":[{"name":"Lofi Beats","uri":"spotify:playlist:p1","owner":{"display_name":"Andrez"}},{"name":"Rain","uri":"spotify:playlist:p2"}]}}"#,
+        )]);
+        let playlists = search_playlists("lofi rain", &fake, &path, 500).unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].name, "Lofi Beats");
+        assert_eq!(playlists[0].owner, "Andrez");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].url,
+            "https://api.spotify.com/v1/search?q=lofi+rain&type=playlist&limit=8"
+        );
+    }
+
+    #[test]
+    fn open_playlist_loads_its_tracks_and_plays_them_in_order() {
+        let path = temp_path("playlist-open");
         save_token(&path, &token(99999)).unwrap();
         let fake = Fake::new(vec![
             reply(
                 200,
-                r#"{"playlists":{"items":[{"name":"Lofi Beats","uri":"spotify:playlist:p1","owner":{"display_name":"Andrez"}},{"name":"Rain","uri":"spotify:playlist:p2"}]}}"#,
+                r#"{"items":[{"is_local":false,"item":{"name":"Song A","uri":"spotify:track:a","artists":[{"name":"X"}]}},{"is_local":false,"item":{"name":"Song B","uri":"spotify:track:b","artists":[{"name":"Y"}]}}]}"#,
             ),
             reply(
                 200,
@@ -1017,29 +1118,17 @@ mod tests {
             reply(204, ""),
             reply(200, PLAYING),
         ]);
-        let playlists = search_playlists("lofi rain", &fake, &path, 500).unwrap();
-        assert_eq!(playlists.len(), 2);
-        assert_eq!(playlists[0].name, "Lofi Beats");
-        assert_eq!(playlists[0].owner, "Andrez");
-        let state = run_action(
-            "play_playlist",
-            Some("spotify:playlist:p2"),
-            &fake,
-            &path,
-            500,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(state.name, "Song");
+        let (tracks, state) = open_playlist("spotify:playlist:p1", &fake, &path, 500).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].name, "Song A");
+        assert_eq!(state.unwrap().name, "Song");
         let calls = fake.calls();
         assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].method, "GET");
         assert_eq!(
             calls[0].url,
-            "https://api.spotify.com/v1/search?q=lofi+rain&type=playlist&limit=8"
+            "https://api.spotify.com/v1/playlists/p1/items?limit=100"
         );
         assert_eq!(calls[1].url, sp::api_url("/me/player/devices", &[]));
-        assert_eq!(calls[2].method, "PUT");
         assert_eq!(
             calls[2].url,
             "https://api.spotify.com/v1/me/player/play?device_id=dev1"
@@ -1047,8 +1136,86 @@ mod tests {
         assert_eq!(calls[2].content_type.as_deref(), Some("application/json"));
         assert_eq!(
             calls[2].body.as_deref(),
-            Some(r#"{"context_uri":"spotify:playlist:p2"}"#)
+            Some(r#"{"uris":["spotify:track:a","spotify:track:b"]}"#)
         );
+    }
+
+    #[test]
+    fn open_playlist_falls_back_to_context_when_items_are_not_listed() {
+        let path = temp_path("playlist-editorial");
+        save_token(&path, &token(99999)).unwrap();
+        let fake = Fake::new(vec![
+            reply(
+                404,
+                r#"{"error":{"status":404,"message":"Playlist not found"}}"#,
+            ),
+            reply(
+                200,
+                r#"{"devices":[{"id":"dev1","name":"PC","is_active":true,"is_restricted":false}]}"#,
+            ),
+            reply(204, ""),
+            reply(200, PLAYING),
+        ]);
+        let (tracks, state) = open_playlist("spotify:playlist:p1", &fake, &path, 500).unwrap();
+        assert!(tracks.is_empty());
+        assert!(state.is_some());
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[2].body.as_deref(),
+            Some(r#"{"context_uri":"spotify:playlist:p1"}"#)
+        );
+    }
+
+    #[test]
+    fn play_tracks_plays_the_reordered_suffix() {
+        let path = temp_path("tracks-order");
+        save_token(&path, &token(99999)).unwrap();
+        let tracks = vec![
+            sp::Track {
+                name: "A".into(),
+                artists: String::new(),
+                uri: "spotify:track:a".into(),
+            },
+            sp::Track {
+                name: "B".into(),
+                artists: String::new(),
+                uri: "spotify:track:b".into(),
+            },
+            sp::Track {
+                name: "C".into(),
+                artists: String::new(),
+                uri: "spotify:track:c".into(),
+            },
+        ];
+        let fake = Fake::new(vec![
+            reply(
+                200,
+                r#"{"devices":[{"id":"dev1","name":"PC","is_active":true,"is_restricted":false}]}"#,
+            ),
+            reply(204, ""),
+            reply(200, PLAYING),
+        ]);
+        let state = play_tracks(&tracks, 1, &fake, &path, 500).unwrap();
+        assert!(state.is_some());
+        assert_eq!(
+            fake.calls()[1].body.as_deref(),
+            Some(r#"{"uris":["spotify:track:b","spotify:track:c"]}"#)
+        );
+    }
+
+    #[test]
+    fn open_playlist_requires_the_playlist_scope_and_clears_the_token() {
+        let path = temp_path("playlist-scope");
+        let mut old = token(99999);
+        old.scope = "user-read-playback-state".into();
+        save_token(&path, &old).unwrap();
+        let fake = Fake::new(vec![]);
+        assert_eq!(
+            open_playlist("spotify:playlist:p1", &fake, &path, 500).unwrap_err(),
+            SpotifyError::Unauthorized
+        );
+        assert!(load_token(&path).is_none());
     }
 
     #[test]

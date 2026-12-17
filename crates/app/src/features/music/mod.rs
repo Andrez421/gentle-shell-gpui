@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
-use gentle_core::spotify::{Playlist, Provider, SpotifyError};
+use gentle_core::spotify::{Playlist, Provider, SpotifyError, Track};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
@@ -217,6 +217,9 @@ pub struct Music {
     job_seq: u64,
     spotify_mood: String,
     spotify_playlists: Vec<Playlist>,
+    spotify_playlist: String,
+    spotify_tracks: Vec<Track>,
+    playlist_open: bool,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -288,6 +291,9 @@ impl Music {
             job_seq: 0,
             spotify_mood: String::new(),
             spotify_playlists: Vec::new(),
+            spotify_playlist: String::new(),
+            spotify_tracks: Vec::new(),
+            playlist_open: true,
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -425,6 +431,9 @@ impl Music {
         self.volume_touched = None;
         self.spotify_mood.clear();
         self.spotify_playlists.clear();
+        self.spotify_playlist.clear();
+        self.spotify_tracks.clear();
+        self.playlist_open = true;
         self.spotify_connected = spotify::connected();
         match (previous, provider) {
             (Provider::Gentle, Provider::Spotify) => {
@@ -853,18 +862,164 @@ impl Music {
         });
     }
 
-    /// Play a playlist chosen from the Spotify search results.
+    /// Play a playlist chosen from the search results: fetch its tracks,
+    /// show them as the ordered playlist list and start the first one.
     fn play_spotify_playlist(&mut self, uri: String, name: String, cx: &mut Context<Self>) {
         if self.job.is_some() {
             return;
         }
-        let requests = vec![Request {
-            action: "play_playlist",
-            value: Some(uri),
-            shell: None,
-            timeout: CONTROL_TIMEOUT,
-        }];
-        self.run_job(Job::OpeningPlaylist(name), requests, true, cx);
+        self.spotify_playlists.clear();
+        if !self.spotify_connected {
+            self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
+            cx.notify();
+            return;
+        }
+        let provider = self.provider;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.spotify_tracks.clear();
+        self.spotify_playlist = name.clone();
+        self.playlist_open = true;
+        self.job = Some(Job::OpeningPlaylist(name.clone()));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = spotify::token_path() else {
+                        return Err(RequestError::Spotify(SpotifyError::NotConnected));
+                    };
+                    spotify::open_playlist(&uri, &spotify::Ureq, &path, gentle_core::spotify::now())
+                        .map_err(RequestError::Spotify)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok((tracks, state)) => {
+                        this.spotify_tracks = tracks;
+                        this.spotify_playlist = name.clone();
+                        this.spotify_mood = name.clone();
+                        this.playlist_open = true;
+                        let note = state.as_ref().map(|state| {
+                            (
+                                format!(
+                                    "{} {}",
+                                    language::text(cx, "music.now_playing.prefix"),
+                                    state.name
+                                ),
+                                true,
+                            )
+                        });
+                        this.apply(provider, Ok(state), window, cx);
+                        this.note = note;
+                    }
+                    Err(error) => {
+                        if matches!(
+                            &error,
+                            RequestError::Spotify(
+                                SpotifyError::Unauthorized | SpotifyError::NotConnected
+                            )
+                        ) {
+                            this.spotify_disconnected();
+                        }
+                        this.note = Some((error.text(cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Play the playlist list from `index` in its current (reordered) order.
+    fn play_spotify_track(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.job.is_some() || index >= self.spotify_tracks.len() {
+            return;
+        }
+        let provider = self.provider;
+        let tracks = self.spotify_tracks.clone();
+        let playlist_name = self.spotify_playlist.clone();
+        let track_name = tracks[index].name.clone();
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.job = Some(Job::OpeningPlaylist(track_name));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = spotify::token_path() else {
+                        return Err(RequestError::Spotify(SpotifyError::NotConnected));
+                    };
+                    spotify::play_tracks(
+                        &tracks,
+                        index,
+                        &spotify::Ureq,
+                        &path,
+                        gentle_core::spotify::now(),
+                    )
+                    .map_err(RequestError::Spotify)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok(state) => {
+                        this.spotify_mood = playlist_name;
+                        let note = state.as_ref().map(|state| {
+                            (
+                                format!(
+                                    "{} {}",
+                                    language::text(cx, "music.now_playing.prefix"),
+                                    state.name
+                                ),
+                                true,
+                            )
+                        });
+                        this.apply(provider, Ok(state), window, cx);
+                        this.note = note;
+                    }
+                    Err(error) => {
+                        if matches!(
+                            &error,
+                            RequestError::Spotify(
+                                SpotifyError::Unauthorized | SpotifyError::NotConnected
+                            )
+                        ) {
+                            this.spotify_disconnected();
+                        }
+                        this.note = Some((error.text(cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn move_spotify_track(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let len = self.spotify_tracks.len();
+        if index >= len {
+            return;
+        }
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= len {
+            return;
+        }
+        self.spotify_tracks.swap(index, target as usize);
+        cx.notify();
+    }
+
+    fn toggle_playlist(&mut self, cx: &mut Context<Self>) {
+        self.playlist_open = !self.playlist_open;
+        cx.notify();
     }
 
     fn run_job(
