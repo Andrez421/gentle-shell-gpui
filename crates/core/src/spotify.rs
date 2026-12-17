@@ -144,6 +144,7 @@ pub struct Device {
 pub struct Playlist {
     pub name: String,
     pub uri: String,
+    pub owner: String,
 }
 
 /// Why a Spotify request failed, classified from the HTTP answer.
@@ -265,30 +266,61 @@ pub fn parse_devices(json: &str) -> Result<Vec<Device>, SpotifyError> {
         .collect())
 }
 
-/// Pick the device a play command should target: the active unrestricted
-/// one, else the first unrestricted one, else none.
-pub fn pick_device(devices: &[Device]) -> Option<&Device> {
+/// Pick the device a play command should target: a device whose name matches
+/// `preferred` (this computer's Spotify, so audio plays locally), else the
+/// active unrestricted one, else the first unrestricted one, else none.
+pub fn pick_device_for<'a>(devices: &'a [Device], preferred: Option<&str>) -> Option<&'a Device> {
+    if let Some(preferred) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
+        let needle = preferred.to_lowercase();
+        if let Some(device) = devices
+            .iter()
+            .find(|device| !device.is_restricted && device.name.to_lowercase().contains(&needle))
+        {
+            return Some(device);
+        }
+    }
+    let not_web = |device: &Device| !device.name.to_lowercase().contains("web player");
     devices
         .iter()
-        .find(|device| device.is_active && !device.is_restricted)
+        .find(|device| device.is_active && !device.is_restricted && not_web(device))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| !device.is_restricted && not_web(device))
+        })
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.is_active && !device.is_restricted)
+        })
         .or_else(|| devices.iter().find(|device| !device.is_restricted))
 }
 
-/// Pick the playlist a mood search will play: the first playlist with a
-/// URI, else [`SpotifyError::EmptySearch`].
-pub fn parse_search_playlist(json: &str) -> Result<Playlist, SpotifyError> {
+/// [`pick_device_for`] without a preferred local name.
+pub fn pick_device(devices: &[Device]) -> Option<&Device> {
+    pick_device_for(devices, None)
+}
+
+/// Parse every playlist a search returns that has a URI, in API order.
+pub fn parse_search_playlists(json: &str) -> Result<Vec<Playlist>, SpotifyError> {
     let value: Value = serde_json::from_str(json)
         .map_err(|error| SpotifyError::Invalid(format!("invalid search response: {error}")))?;
     let items = value["playlists"]["items"].as_array();
-    for item in items.into_iter().flatten() {
-        if let Some(uri) = item["uri"].as_str().filter(|uri| !uri.is_empty()) {
-            return Ok(Playlist {
+    Ok(items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let uri = item["uri"].as_str().filter(|uri| !uri.is_empty())?;
+            Some(Playlist {
                 name: item["name"].as_str().unwrap_or_default().to_string(),
                 uri: uri.to_string(),
-            });
-        }
-    }
-    Err(SpotifyError::EmptySearch)
+                owner: item["owner"]["display_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect())
 }
 
 /// Classify a non-2xx Spotify API answer from its status, error body and
@@ -511,19 +543,80 @@ mod tests {
     }
 
     #[test]
-    fn search_finds_the_first_playlist_with_a_uri() {
-        let json =
-            r#"{"playlists":{"items":[null,{"name":"Lofi Beats","uri":"spotify:playlist:p1"}]}}"#;
+    fn search_parses_every_playlist_with_uri_and_owner() {
+        let json = r#"{"playlists":{"items":[null,{"name":"Lofi Beats","uri":"spotify:playlist:p1","owner":{"display_name":"Andrez"}},{"name":"No URI"},{"name":"Rain","uri":"spotify:playlist:p2"}]}}"#;
         assert_eq!(
-            parse_search_playlist(json).unwrap(),
-            Playlist {
-                name: "Lofi Beats".into(),
-                uri: "spotify:playlist:p1".into()
-            }
+            parse_search_playlists(json).unwrap(),
+            vec![
+                Playlist {
+                    name: "Lofi Beats".into(),
+                    uri: "spotify:playlist:p1".into(),
+                    owner: "Andrez".into(),
+                },
+                Playlist {
+                    name: "Rain".into(),
+                    uri: "spotify:playlist:p2".into(),
+                    owner: String::new(),
+                },
+            ]
+        );
+        assert!(
+            parse_search_playlists(r#"{"playlists":{"items":[null]}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            parse_search_playlists("not json"),
+            Err(SpotifyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn prefers_a_desktop_device_over_a_web_player_without_a_name_match() {
+        let devices = vec![
+            Device {
+                id: "web".into(),
+                name: "Web Player (Chrome)".into(),
+                is_active: true,
+                is_restricted: false,
+            },
+            Device {
+                id: "local".into(),
+                name: "Spotify".into(),
+                is_active: false,
+                is_restricted: false,
+            },
+        ];
+        assert_eq!(
+            pick_device_for(&devices, Some("cachyos")).map(|d| d.id.as_str()),
+            Some("local")
+        );
+        assert_eq!(pick_device(&devices).map(|d| d.id.as_str()), Some("local"));
+    }
+
+    #[test]
+    fn preferred_device_matches_local_name_before_the_active_one() {
+        let devices = vec![
+            Device {
+                id: "web".into(),
+                name: "Web Player (Chrome)".into(),
+                is_active: true,
+                is_restricted: false,
+            },
+            Device {
+                id: "local".into(),
+                name: "cachyos-ofcsis-desktop".into(),
+                is_active: false,
+                is_restricted: false,
+            },
+        ];
+        assert_eq!(
+            pick_device_for(&devices, Some("cachyos")).map(|d| d.id.as_str()),
+            Some("local")
         );
         assert_eq!(
-            parse_search_playlist(r#"{"playlists":{"items":[null]}}"#),
-            Err(SpotifyError::EmptySearch)
+            pick_device_for(&devices, Some("other")).map(|d| d.id.as_str()),
+            Some("local")
         );
     }
 

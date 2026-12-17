@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
-use gentle_core::spotify::{Provider, SpotifyError};
+use gentle_core::spotify::{Playlist, Provider, SpotifyError};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
@@ -180,6 +180,7 @@ pub enum Job {
     Starting,
     Composing(String),
     Searching(String),
+    OpeningPlaylist(String),
 }
 
 /// The title-bar button's look changed (installed, playing, paused).
@@ -215,6 +216,7 @@ pub struct Music {
     login_seq: u64,
     job_seq: u64,
     spotify_mood: String,
+    spotify_playlists: Vec<Playlist>,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -226,9 +228,15 @@ impl EventEmitter<MusicChanged> for Music {}
 
 impl Music {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mood = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(language::text(cx, "music.mood.placeholder"))
-        });
+        let provider = load_provider();
+        let spotify_connected = spotify::connected();
+        let placeholder_key = if provider == Provider::Spotify {
+            "music.spotify.mood.placeholder"
+        } else {
+            "music.mood.placeholder"
+        };
+        let mood = cx
+            .new(|cx| InputState::new(window, cx).placeholder(language::text(cx, placeholder_key)));
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -258,8 +266,6 @@ impl Music {
                 this.refresh_placeholder(window, cx)
             }),
         ];
-        let provider = load_provider();
-        let spotify_connected = spotify::connected();
         let mut this = Self {
             status: None,
             state: None,
@@ -281,6 +287,7 @@ impl Music {
             login_seq: 0,
             job_seq: 0,
             spotify_mood: String::new(),
+            spotify_playlists: Vec::new(),
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -417,6 +424,7 @@ impl Music {
         self.sliding = false;
         self.volume_touched = None;
         self.spotify_mood.clear();
+        self.spotify_playlists.clear();
         self.spotify_connected = spotify::connected();
         match (previous, provider) {
             (Provider::Gentle, Provider::Spotify) => {
@@ -752,8 +760,7 @@ impl Music {
         self.run_job(Job::Starting, vec![Request::slow("start")], false, cx);
     }
 
-    /// Recompose to `mood` (Gentle Music) or search and play a Spotify
-    /// playlist for it.
+    /// Recompose to `mood` (Gentle Music) or search Spotify playlists.
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
         if self.provider == Provider::Spotify {
             if !self.spotify_connected {
@@ -761,13 +768,7 @@ impl Music {
                 cx.notify();
                 return;
             }
-            let requests = vec![Request {
-                action: "mood",
-                value: Some(mood.clone()),
-                shell: None,
-                timeout: CONTROL_TIMEOUT,
-            }];
-            self.run_job(Job::Searching(mood), requests, true, cx);
+            self.search_spotify_playlists(mood, cx);
             return;
         }
         // In a backend the player runs there, with its login PATH: its
@@ -798,6 +799,74 @@ impl Music {
         self.run_job(Job::Composing(mood), requests, true, cx);
     }
 
+    /// Search Spotify playlists for the field; the results list is shown
+    /// in the panel and clicking one plays it.
+    fn search_spotify_playlists(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        if !self.spotify_connected {
+            self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
+            cx.notify();
+            return;
+        }
+        let provider = self.provider;
+        self.spotify_playlists.clear();
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.job = Some(Job::Searching(query.clone()));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = spotify::token_path() else {
+                        return Err(RequestError::Spotify(SpotifyError::NotConnected));
+                    };
+                    spotify::search_playlists(
+                        &query,
+                        &spotify::Ureq,
+                        &path,
+                        gentle_core::spotify::now(),
+                    )
+                    .map_err(RequestError::Spotify)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok(playlists) => {
+                        this.spotify_playlists = playlists;
+                        this.note = None;
+                    }
+                    Err(error) => {
+                        this.spotify_playlists.clear();
+                        this.note = Some((error.text(cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Play a playlist chosen from the Spotify search results.
+    fn play_spotify_playlist(&mut self, uri: String, name: String, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        let requests = vec![Request {
+            action: "play_playlist",
+            value: Some(uri),
+            shell: None,
+            timeout: CONTROL_TIMEOUT,
+        }];
+        self.run_job(Job::OpeningPlaylist(name), requests, true, cx);
+    }
+
     fn run_job(
         &mut self,
         job: Job,
@@ -817,7 +886,9 @@ impl Music {
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         let mood_on_success = match &job {
-            Job::Composing(mood) | Job::Searching(mood) => Some(mood.clone()),
+            Job::Composing(mood) | Job::Searching(mood) | Job::OpeningPlaylist(mood) => {
+                Some(mood.clone())
+            }
             Job::Starting => None,
         };
         self.job = Some(job);

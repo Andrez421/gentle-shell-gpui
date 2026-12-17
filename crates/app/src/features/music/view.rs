@@ -336,9 +336,13 @@ impl Music {
             .child(
                 ui::field()
                     .child(
-                        Icon::new(IconName::Sparkles)
-                            .small()
-                            .text_color(ui::faint()),
+                        Icon::new(if self.provider == Provider::Spotify {
+                            IconName::Search
+                        } else {
+                            IconName::Sparkles
+                        })
+                        .small()
+                        .text_color(ui::faint()),
                     )
                     .child(
                         div()
@@ -371,6 +375,10 @@ impl Music {
                             "{} “{mood}”…",
                             language::text(cx, "music.spotify.job.searching.prefix")
                         ),
+                        Job::OpeningPlaylist(name) => format!(
+                            "{} “{name}”…",
+                            language::text(cx, "music.spotify.job.opening.prefix")
+                        ),
                     }),
                 (None, Some((text, ok))) => div()
                     .text_xs()
@@ -388,6 +396,62 @@ impl Music {
                         },
                     )),
             })
+            .when(!self.spotify_playlists.is_empty(), |d| {
+                d.child(self.render_spotify_playlists(cx))
+            })
+    }
+
+    /// The Spotify playlist results under the search field; clicking one
+    /// plays it.
+    fn render_spotify_playlists(&self, cx: &mut Context<Self>) -> Div {
+        v_flex().w_full().gap_0p5().children(
+            self.spotify_playlists
+                .iter()
+                .take(super::spotify::SEARCH_LIMIT as usize)
+                .enumerate()
+                .map(|(i, playlist)| {
+                    let uri = playlist.uri.clone();
+                    let name = playlist.name.clone();
+                    h_flex()
+                        .id(("spotify-playlist", i))
+                        .role(Role::Button)
+                        .aria_label(playlist.name.clone())
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(ui::surface_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.play_spotify_playlist(uri.clone(), name.clone(), cx);
+                        }))
+                        .child(Icon::new(IconName::Music).small().text_color(ui::faint()))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ui::fg())
+                                        .truncate()
+                                        .child(playlist.name.clone()),
+                                )
+                                .when(!playlist.owner.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ui::muted())
+                                            .truncate()
+                                            .child(playlist.owner.clone()),
+                                    )
+                                }),
+                        )
+                }),
+        )
     }
 }
 

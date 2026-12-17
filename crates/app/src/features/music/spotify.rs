@@ -47,6 +47,32 @@ pub fn connected() -> bool {
     token_path().and_then(|path| load_token(&path)).is_some()
 }
 
+/// How many playlists a search lists in the panel (the API allows 1–10).
+pub const SEARCH_LIMIT: u8 = 8;
+
+/// The Spotify device name this computer should prefer so audio plays
+/// locally. `GENTLE_SHELL_SPOTIFY_DEVICE` overrides the host name.
+pub fn local_device_name() -> Option<String> {
+    if let Ok(name) = std::env::var("GENTLE_SHELL_SPOTIFY_DEVICE") {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_string())
+        });
+    name.filter(|name| !name.trim().is_empty())
+}
+
 pub fn load_token(path: &Path) -> Option<Token> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -491,17 +517,12 @@ impl Service<'_> {
     }
 
     fn play_anywhere(&self, body: Option<&str>, now: i64) -> Result<(), SpotifyError> {
-        match self.play_on(None, body, now) {
-            Ok(()) => Ok(()),
-            Err(SpotifyError::NoActiveDevice) => {
-                let devices = self.devices(now)?;
-                let Some(device) = sp::pick_device(&devices) else {
-                    return Err(SpotifyError::NoActiveDevice);
-                };
-                self.play_on(Some(&device.id), body, now)
-            }
-            Err(error) => Err(error),
-        }
+        let devices = self.devices(now)?;
+        let preferred = local_device_name();
+        let Some(device) = sp::pick_device_for(&devices, preferred.as_deref()) else {
+            return Err(SpotifyError::NoActiveDevice);
+        };
+        self.play_on(Some(&device.id), body, now)
     }
 
     pub fn start(&self, now: i64) -> Result<(), SpotifyError> {
@@ -552,23 +573,33 @@ impl Service<'_> {
         }
     }
 
-    pub fn search_playlist(&self, query: &str, now: i64) -> Result<sp::Playlist, SpotifyError> {
+    pub fn search_playlists(
+        &self,
+        query: &str,
+        limit: u8,
+        now: i64,
+    ) -> Result<Vec<sp::Playlist>, SpotifyError> {
         let query = query.trim();
         if query.is_empty() {
-            return Err(SpotifyError::Invalid("the mood text is empty".into()));
+            return Err(SpotifyError::Invalid("the search text is empty".into()));
         }
         let trimmed: String = query.chars().take(250).collect();
+        let limit = limit.clamp(1, 10).to_string();
         let response = self.request(
             "GET",
             &sp::api_url(
                 "/search",
-                &[("q", &trimmed), ("type", "playlist"), ("limit", "1")],
+                &[("q", &trimmed), ("type", "playlist"), ("limit", &limit)],
             ),
             None,
             None,
             now,
         )?;
-        sp::parse_search_playlist(&response.body)
+        let playlists = sp::parse_search_playlists(&response.body)?;
+        if playlists.is_empty() {
+            return Err(SpotifyError::EmptySearch);
+        }
+        Ok(playlists)
     }
 
     pub fn play_context(&self, uri: &str, now: i64) -> Result<(), SpotifyError> {
@@ -582,6 +613,21 @@ fn parse_volume(value: Option<&str>) -> Result<u32, SpotifyError> {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|percent| *percent <= 100)
         .ok_or_else(|| SpotifyError::Invalid("volume must be a whole number from 0 to 100".into()))
+}
+
+/// Search Spotify playlists for the panel's search field.
+pub fn search_playlists(
+    query: &str,
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<Vec<sp::Playlist>, SpotifyError> {
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    service.search_playlists(query, SEARCH_LIMIT, now)
 }
 
 /// Run one Music action against Spotify, answering like `gentle-stream ctl`:
@@ -613,9 +659,16 @@ pub fn run_action(
         "next" => service.next(now),
         "toggle" => service.toggle(now),
         "volume" => parse_volume(value).and_then(|percent| service.volume(percent, now)),
-        "mood" => service
-            .search_playlist(value.unwrap_or(""), now)
-            .and_then(|playlist| service.play_context(&playlist.uri, now)),
+        "play_playlist" => {
+            let uri = value.unwrap_or("").trim();
+            if !uri.starts_with("spotify:") {
+                Err(SpotifyError::Invalid(
+                    "expected a Spotify playlist URI".into(),
+                ))
+            } else {
+                service.play_context(uri, now)
+            }
+        }
         other => Err(SpotifyError::Invalid(format!(
             "unknown Spotify action: {other}"
         ))),
@@ -912,15 +965,11 @@ mod tests {
             Err(SpotifyError::Invalid("volume must be 0 to 100".into()))
         );
 
-        // No active device: look it up and retry targeting its id.
+        // Play picks a device first and targets its id.
         let fake = Fake::new(vec![
             reply(
-                404,
-                r#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,
-            ),
-            reply(
                 200,
-                r#"{"devices":[{"id":"dev1","name":"PC","is_active":false,"is_restricted":false}]}"#,
+                r#"{"devices":[{"id":"dev1","name":"PC","is_active":true,"is_restricted":false}]}"#,
             ),
             reply(204, ""),
         ]);
@@ -931,11 +980,10 @@ mod tests {
         };
         service.start(10).unwrap();
         let calls = fake.calls();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].url, sp::api_url("/me/player/play", &[]));
-        assert_eq!(calls[1].url, sp::api_url("/me/player/devices", &[]));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].url, sp::api_url("/me/player/devices", &[]));
         assert_eq!(
-            calls[2].url,
+            calls[1].url,
             "https://api.spotify.com/v1/me/player/play?device_id=dev1"
         );
 
@@ -954,34 +1002,52 @@ mod tests {
     }
 
     #[test]
-    fn mood_searches_a_playlist_and_plays_it_through_run_action() {
-        let path = temp_path("mood");
+    fn search_lists_playlists_and_play_playlist_plays_the_chosen_one() {
+        let path = temp_path("playlists");
         save_token(&path, &token(99999)).unwrap();
         let fake = Fake::new(vec![
             reply(
                 200,
-                r#"{"playlists":{"items":[{"name":"Lofi Beats","uri":"spotify:playlist:p1"}]}}"#,
+                r#"{"playlists":{"items":[{"name":"Lofi Beats","uri":"spotify:playlist:p1","owner":{"display_name":"Andrez"}},{"name":"Rain","uri":"spotify:playlist:p2"}]}}"#,
+            ),
+            reply(
+                200,
+                r#"{"devices":[{"id":"dev1","name":"PC","is_active":true,"is_restricted":false}]}"#,
             ),
             reply(204, ""),
             reply(200, PLAYING),
         ]);
-        let state = run_action("mood", Some("lofi rain"), &fake, &path, 500)
-            .unwrap()
-            .unwrap();
+        let playlists = search_playlists("lofi rain", &fake, &path, 500).unwrap();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].name, "Lofi Beats");
+        assert_eq!(playlists[0].owner, "Andrez");
+        let state = run_action(
+            "play_playlist",
+            Some("spotify:playlist:p2"),
+            &fake,
+            &path,
+            500,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(state.name, "Song");
         let calls = fake.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].method, "GET");
         assert_eq!(
             calls[0].url,
-            "https://api.spotify.com/v1/search?q=lofi+rain&type=playlist&limit=1"
+            "https://api.spotify.com/v1/search?q=lofi+rain&type=playlist&limit=8"
         );
-        assert_eq!(calls[1].method, "PUT");
-        assert_eq!(calls[1].url, sp::api_url("/me/player/play", &[]));
-        assert_eq!(calls[1].content_type.as_deref(), Some("application/json"));
+        assert_eq!(calls[1].url, sp::api_url("/me/player/devices", &[]));
+        assert_eq!(calls[2].method, "PUT");
         assert_eq!(
-            calls[1].body.as_deref(),
-            Some(r#"{"context_uri":"spotify:playlist:p1"}"#)
+            calls[2].url,
+            "https://api.spotify.com/v1/me/player/play?device_id=dev1"
+        );
+        assert_eq!(calls[2].content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            calls[2].body.as_deref(),
+            Some(r#"{"context_uri":"spotify:playlist:p2"}"#)
         );
     }
 
