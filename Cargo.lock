@@ -2557,6 +2557,7 @@ dependencies = [
  "flate2",
  "fontdb 0.24.0",
  "gentle-core",
+ "getrandom 0.4.3",
  "gpui",
  "gpui-kit",
  "gstreamer",

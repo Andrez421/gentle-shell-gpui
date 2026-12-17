@@ -15,6 +15,7 @@
 //! started elsewhere); the popover polls a little faster while it is open.
 
 mod client;
+mod spotify;
 mod view;
 
 pub use view::title_button;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
+use gentle_core::spotify::{Provider, SpotifyError};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
@@ -59,21 +61,114 @@ impl Request {
     }
 }
 
-/// Run one ctl request against the resolved player. `Ok(None)` means nothing
+/// A request failure: gentle-stream's own text, or a classified Spotify
+/// error translated when shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RequestError {
+    Text(String),
+    Spotify(SpotifyError),
+}
+
+impl RequestError {
+    fn text(&self, cx: &App) -> String {
+        match self {
+            RequestError::Text(text) => text.clone(),
+            RequestError::Spotify(error) => spotify_error_text(error, cx),
+        }
+    }
+}
+
+fn spotify_error_text(error: &SpotifyError, cx: &App) -> String {
+    match error {
+        SpotifyError::NotConnected => language::text(cx, "music.spotify.error.not_connected"),
+        SpotifyError::Unauthorized => language::text(cx, "music.spotify.error.unauthorized"),
+        SpotifyError::Forbidden => language::text(cx, "music.spotify.error.forbidden"),
+        SpotifyError::NoActiveDevice => language::text(cx, "music.spotify.error.no_device"),
+        SpotifyError::RateLimited { quota: true, .. } => {
+            language::text(cx, "music.spotify.error.quota")
+        }
+        SpotifyError::RateLimited { quota: false, .. } => {
+            language::text(cx, "music.spotify.error.rate_limited")
+        }
+        SpotifyError::EmptySearch => language::text(cx, "music.spotify.error.empty_search"),
+        SpotifyError::Server(_) => language::text(cx, "music.spotify.error.server"),
+        SpotifyError::Network(_) => language::text(cx, "music.spotify.error.network"),
+        SpotifyError::BadRequest(detail)
+        | SpotifyError::NotFound(detail)
+        | SpotifyError::Invalid(detail)
+        | SpotifyError::Other(_, detail) => {
+            let base = language::text(cx, "music.spotify.error.invalid");
+            if detail.is_empty() {
+                base
+            } else {
+                format!("{base} {detail}")
+            }
+        }
+    }
+}
+
+/// Run one request against the selected provider. `Ok(None)` means nothing
 /// is playing (or the player is gone), which callers take as cleanly stopped.
 fn run_request(
+    provider: Provider,
     action: &str,
     value: Option<&str>,
     shell: Option<&Path>,
     timeout: Duration,
-) -> Result<Option<MusicState>, String> {
-    let Some(player) = setup::player() else {
-        return Ok(None);
+) -> Result<Option<MusicState>, RequestError> {
+    match provider {
+        Provider::Gentle => {
+            let Some(player) = setup::player() else {
+                return Ok(None);
+            };
+            match client::run(&player, action, value, shell, timeout) {
+                Ok(state) => Ok(state),
+                Err(client::Error::NoPlayer) => Ok(None),
+                Err(client::Error::Failed(error)) => Err(RequestError::Text(error)),
+            }
+        }
+        Provider::Spotify => {
+            let Some(path) = spotify::token_path() else {
+                return Err(RequestError::Spotify(SpotifyError::NotConnected));
+            };
+            spotify::run_action(
+                action,
+                value,
+                &spotify::Ureq,
+                &path,
+                gentle_core::spotify::now(),
+            )
+            .map_err(RequestError::Spotify)
+        }
+    }
+}
+
+/// Read the saved Music provider; Windows defaults to Spotify because
+/// gentle-stream only runs on Unix.
+fn load_provider() -> Provider {
+    let saved = crate::shared::data_dir::app().and_then(|dir| {
+        crate::shared::themes::read_key(
+            &dir.join("settings.json"),
+            gentle_core::spotify::SETTINGS_KEY,
+        )
+    });
+    match saved {
+        Some(value) => Provider::from_settings(Some(&value)),
+        None if !setup::SUPPORTED => Provider::Spotify,
+        None => Provider::Gentle,
+    }
+}
+
+fn save_provider(provider: Provider) {
+    let Some(dir) = crate::shared::data_dir::app() else {
+        return;
     };
-    match client::run(&player, action, value, shell, timeout) {
-        Ok(state) => Ok(state),
-        Err(client::Error::NoPlayer) => Ok(None),
-        Err(client::Error::Failed(error)) => Err(error),
+    if let Err(error) = crate::shared::themes::write_key(
+        &dir.join("settings.json"),
+        gentle_core::spotify::SETTINGS_KEY,
+        provider.to_settings(),
+    ) {
+        eprintln!("gentle-shell-gpui: could not save the Music provider: {error}");
     }
 }
 
@@ -82,6 +177,7 @@ fn run_request(
 pub enum Job {
     Starting,
     Composing(String),
+    Searching(String),
 }
 
 /// The title-bar button's look changed (installed, playing, paused).
@@ -109,9 +205,14 @@ pub struct Music {
     volume_touched: Option<Instant>,
     /// This app started the player, so quitting the app stops it.
     started_here: bool,
+    provider: Provider,
+    spotify_connected: bool,
+    spotify_login: bool,
+    spotify_mood: String,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
+    _login: Task<()>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -151,6 +252,8 @@ impl Music {
                 this.refresh_placeholder(window, cx)
             }),
         ];
+        let provider = load_provider();
+        let spotify_connected = spotify::connected();
         let mut this = Self {
             status: None,
             state: None,
@@ -164,9 +267,14 @@ impl Music {
             volume_pending: None,
             volume_touched: None,
             started_here: false,
+            provider,
+            spotify_connected,
+            spotify_login: false,
+            spotify_mood: String::new(),
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
+            _login: Task::ready(()),
             _subscriptions: subscriptions,
         };
         this._poll = cx.spawn_in(window, async move |this, cx| {
@@ -184,10 +292,14 @@ impl Music {
                 };
                 cx.background_executor().timer(wait).await;
                 crate::shared::diagnostics::tick();
-                let Some(action) = poll else { continue };
+                let Some((action, provider)) = poll else {
+                    continue;
+                };
                 let result = cx
                     .background_executor()
-                    .spawn(async move { run_request(action, None, None, CONTROL_TIMEOUT) })
+                    .spawn(
+                        async move { run_request(provider, action, None, None, CONTROL_TIMEOUT) },
+                    )
                     .await;
                 if this
                     .update_in(cx, |this, window, cx| this.apply(result, window, cx))
@@ -204,7 +316,12 @@ impl Music {
     /// A language chosen later: the mood field keeps the prompt it was made
     /// with until it is given the new one.
     fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = language::text(cx, "music.mood.placeholder");
+        let key = if self.provider == Provider::Spotify {
+            "music.spotify.mood.placeholder"
+        } else {
+            "music.mood.placeholder"
+        };
+        let placeholder = language::text(cx, key);
         self.mood.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx)
         });
@@ -219,7 +336,8 @@ impl Music {
                 .spawn(async { setup::status() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !status.usable() {
+                this.spotify_connected = spotify::connected();
+                if !status.usable() && this.provider == Provider::Gentle {
                     this.state = None;
                 }
                 this.status = Some(status);
@@ -229,9 +347,12 @@ impl Music {
         });
     }
 
-    /// The button shows: gentle-stream is installed and runs here.
+    /// The button shows: gentle-stream is installed here, Spotify is the
+    /// selected provider, or this system has no gentle-stream to fall back on.
     pub fn available(&self) -> bool {
         self.status.as_ref().is_some_and(MusicStatus::usable)
+            || self.provider == Provider::Spotify
+            || !setup::SUPPORTED
     }
 
     pub fn playing(&self) -> bool {
@@ -253,7 +374,110 @@ impl Music {
         cx.notify();
     }
 
-    /// Use the existing ctl client and mood workflow, never a chat prompt.
+    /// Switch between Gentle Music and Spotify, saving the choice and
+    /// stopping the player being left so both never sound at once.
+    pub fn set_provider(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider == provider {
+            return;
+        }
+        let previous = self.provider;
+        let was_playing = self.playing();
+        self.provider = provider;
+        save_provider(provider);
+        self.state = None;
+        self.note = None;
+        self.job = None;
+        self.spotify_login = false;
+        self.spotify_mood.clear();
+        self.spotify_connected = spotify::connected();
+        match (previous, provider) {
+            (Provider::Gentle, Provider::Spotify) => {
+                if (self.started_here || was_playing) && setup::player().is_some() {
+                    std::thread::spawn(|| {
+                        let _ = run_request(Provider::Gentle, "stop", None, None, CONTROL_TIMEOUT);
+                    });
+                }
+                self.started_here = false;
+            }
+            (Provider::Spotify, Provider::Gentle) if self.spotify_connected && was_playing => {
+                std::thread::spawn(|| {
+                    let Some(path) = spotify::token_path() else {
+                        return;
+                    };
+                    let _ = spotify::run_action(
+                        "pause",
+                        None,
+                        &spotify::Ureq,
+                        &path,
+                        gentle_core::spotify::now(),
+                    );
+                });
+            }
+            _ => {}
+        }
+        self.refresh_placeholder(window, cx);
+        cx.emit(MusicChanged);
+        cx.notify();
+        self.send_status(cx);
+    }
+
+    /// Open Spotify's consent page and wait for the loopback redirect,
+    /// saving the token when the user allows the app.
+    fn start_spotify_login(&mut self, cx: &mut Context<Self>) {
+        if self.spotify_login {
+            return;
+        }
+        let client_id = spotify::client_id();
+        let (url, login) =
+            match spotify::start_login(&client_id, gentle_core::spotify::REDIRECT_URI) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.note = Some((error, false));
+                    cx.notify();
+                    return;
+                }
+            };
+        cx.open_url(&url);
+        self.spotify_login = true;
+        self.note = None;
+        cx.notify();
+        self._login = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = spotify::token_path() else {
+                        return Err(RequestError::Spotify(SpotifyError::NotConnected));
+                    };
+                    login
+                        .wait(&spotify::Ureq, &path, gentle_core::spotify::now())
+                        .map(|_| ())
+                        .map_err(RequestError::Spotify)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.spotify_login = false;
+                this.spotify_connected = spotify::connected();
+                match result {
+                    Ok(()) => {
+                        this.note = Some((language::text(cx, "music.spotify.connected"), true));
+                        this.send_status(cx);
+                    }
+                    Err(error) => {
+                        this.note = Some((error.text(cx), false));
+                    }
+                }
+                cx.emit(MusicChanged);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Use the existing provider workflow, never a chat prompt.
     pub fn run_command(&mut self, args: &str, cx: &mut Context<Self>) {
         match args.trim() {
             "" | "status" => self.send_status(cx),
@@ -265,31 +489,50 @@ impl Music {
         }
     }
 
-    fn next_poll(&self) -> (Duration, Option<&'static str>) {
+    fn next_poll(&self) -> (Duration, Option<(&'static str, Provider)>) {
         if !self.available() {
             return (Duration::from_secs(5), None);
         }
-        let wait = if self.watching {
-            Duration::from_secs(1)
-        } else if self.state.is_some() {
-            Duration::from_millis(1500)
-        } else {
-            // A player started elsewhere (`/gentle:music` in a terminal) shows up.
-            Duration::from_secs(4)
+        if self.provider == Provider::Spotify && !self.spotify_connected {
+            return (Duration::from_secs(3), None);
+        }
+        let wait = match self.provider {
+            Provider::Gentle => {
+                if self.watching {
+                    Duration::from_secs(1)
+                } else if self.state.is_some() {
+                    Duration::from_millis(1500)
+                } else {
+                    // A player started elsewhere (`/gentle:music` in a terminal) shows up.
+                    Duration::from_secs(4)
+                }
+            }
+            Provider::Spotify => {
+                if self.watching {
+                    Duration::from_secs(2)
+                } else if self.state.is_some() {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_secs(5)
+                }
+            }
         };
-        (wait, Some("status"))
+        (wait, Some(("status", self.provider)))
     }
 
     fn apply(
         &mut self,
-        result: Result<Option<MusicState>, String>,
+        result: Result<Option<MusicState>, RequestError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let before = (self.state.is_some(), self.playing());
         let mut changed = false;
         match result {
-            Ok(Some(state)) => {
+            Ok(Some(mut state)) => {
+                if self.provider == Provider::Spotify {
+                    state.mood = self.spotify_mood.clone();
+                }
                 let volume = (state.volume * 100.).round();
                 let slider = self.volume.read(cx).value().start();
                 let settling = self.volume_in_flight
@@ -314,7 +557,13 @@ impl Music {
                 }
             }
             Err(error) => {
-                let note = Some((error, false));
+                if matches!(
+                    &error,
+                    RequestError::Spotify(SpotifyError::Unauthorized | SpotifyError::NotConnected)
+                ) {
+                    self.spotify_disconnected();
+                }
+                let note = Some((error.text(cx), false));
                 changed = self.note != note;
                 self.note = note;
             }
@@ -338,12 +587,19 @@ impl Music {
         timeout: Duration,
         cx: &mut Context<Self>,
     ) {
+        let provider = self.provider;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { run_request(action, value.as_deref(), shell.as_deref(), timeout) },
-                )
+                .spawn(async move {
+                    run_request(
+                        provider,
+                        action,
+                        value.as_deref(),
+                        shell.as_deref(),
+                        timeout,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.apply(result, window, cx));
         })
@@ -366,11 +622,14 @@ impl Music {
             return;
         };
         self.volume_in_flight = true;
+        let provider = self.provider;
         cx.spawn(async move |this, cx| {
             let value = percent.to_string();
             let result = cx
                 .background_executor()
-                .spawn(async move { run_request("volume", Some(&value), None, CONTROL_TIMEOUT) })
+                .spawn(async move {
+                    run_request(provider, "volume", Some(&value), None, CONTROL_TIMEOUT)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.volume_in_flight = false;
@@ -402,8 +661,8 @@ impl Music {
     /// saw it play. A player started elsewhere (`/gentle:music` in a
     /// terminal) keeps playing. Blocking, but one bounded request.
     pub fn shutdown(&self) {
-        if self.started_here {
-            let _ = run_request("stop", None, None, CONTROL_TIMEOUT);
+        if self.provider == Provider::Gentle && self.started_here {
+            let _ = run_request(Provider::Gentle, "stop", None, None, CONTROL_TIMEOUT);
         }
     }
 
@@ -422,13 +681,34 @@ impl Music {
         self.set_mood(text, cx);
     }
 
-    /// Start the player (the default lo-fi piece).
+    /// Start the player (the default lo-fi piece, or Spotify playback).
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.provider == Provider::Spotify && !self.spotify_connected {
+            self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
+            cx.notify();
+            return;
+        }
         self.run_job(Job::Starting, vec![Request::slow("start")], false, cx);
     }
 
-    /// Recompose to `mood` (starting the player when nothing plays).
+    /// Recompose to `mood` (Gentle Music) or search and play a Spotify
+    /// playlist for it.
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
+        if self.provider == Provider::Spotify {
+            if !self.spotify_connected {
+                self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
+                cx.notify();
+                return;
+            }
+            let requests = vec![Request {
+                action: "mood",
+                value: Some(mood.clone()),
+                shell: None,
+                timeout: CONTROL_TIMEOUT,
+            }];
+            self.run_job(Job::Searching(mood), requests, true, cx);
+            return;
+        }
         // In a backend the player runs there, with its login PATH: its
         // `gentle-shell` reads the mood.
         let shell = if crate::features::backend::saved() != gentle_core::backend::Backend::Local {
@@ -467,10 +747,16 @@ impl Music {
         if self.job.is_some() {
             return;
         }
-        // Starting (or a mood with nothing playing) makes the player ours.
-        if self.state.is_none() {
+        // Starting (or a mood with nothing playing) makes the Gentle player
+        // ours; Spotify playback belongs to the user's account.
+        if self.state.is_none() && self.provider == Provider::Gentle {
             self.started_here = true;
         }
+        let provider = self.provider;
+        let mood_on_success = match &job {
+            Job::Composing(mood) | Job::Searching(mood) => Some(mood.clone()),
+            Job::Starting => None,
+        };
         self.job = Some(job);
         self.note = None;
         cx.notify();
@@ -478,9 +764,10 @@ impl Music {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut last: Result<Option<MusicState>, String> = Ok(None);
+                    let mut last: Result<Option<MusicState>, RequestError> = Ok(None);
                     for request in requests {
                         last = run_request(
+                            provider,
                             request.action,
                             request.value.as_deref(),
                             request.shell.as_deref(),
@@ -505,12 +792,23 @@ impl Music {
                         true,
                     )),
                     Ok(_) => None,
-                    Err(error) => Some((error.clone(), false)),
+                    Err(error) => Some((error.text(cx), false)),
                 };
+                if result.is_ok()
+                    && this.provider == Provider::Spotify
+                    && let Some(mood) = mood_on_success
+                {
+                    this.spotify_mood = mood;
+                }
                 // Show the new piece now rather than at the next slow poll.
                 this.send_status(cx);
                 cx.notify();
             });
         });
+    }
+
+    fn spotify_disconnected(&mut self) {
+        self.spotify_connected = spotify::connected();
+        self.state = None;
     }
 }

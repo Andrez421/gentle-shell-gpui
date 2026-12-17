@@ -3,6 +3,7 @@
 //! field).
 
 use crate::shared::button::ActionButton;
+use gentle_core::spotify::Provider;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
@@ -55,10 +56,20 @@ impl Music {
                 }
                 (state.name.clone(), details)
             }
-            None => (
-                language::text(cx, "music.title"),
-                language::text(cx, "music.subtitle"),
-            ),
+            None => match self.provider {
+                Provider::Gentle => (
+                    language::text(cx, "music.title"),
+                    language::text(cx, "music.subtitle"),
+                ),
+                Provider::Spotify => (
+                    language::text(cx, "music.spotify.title"),
+                    if self.spotify_connected {
+                        language::text(cx, "music.spotify.subtitle")
+                    } else {
+                        language::text(cx, "music.spotify.connect_hint")
+                    },
+                ),
+            },
         };
         h_flex()
             .gap_2p5()
@@ -104,6 +115,69 @@ impl Music {
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 )
             })
+    }
+
+    /// The simple provider toggle: Gentle Music or Spotify.
+    fn render_provider(&self, cx: &mut Context<Self>) -> Div {
+        let labels: Vec<String> = [
+            language::text(cx, "music.provider.gentle"),
+            language::text(cx, "music.provider.spotify"),
+        ]
+        .to_vec();
+        let selected = Provider::ALL.iter().position(|p| *p == self.provider);
+        h_flex().w_full().min_w_0().child(ui::segmented(
+            "music-provider",
+            language::text(cx, "music.provider.label"),
+            &labels,
+            selected,
+            cx.listener(|this, index: &usize, window, cx| {
+                this.set_provider(Provider::ALL[*index], window, cx);
+            }),
+        ))
+    }
+
+    /// Spotify login: open consent in the browser and wait for the loopback.
+    fn render_spotify_connect(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                ActionButton::new("music-spotify-connect")
+                    .small()
+                    .primary()
+                    .icon(Icon::new(IconName::LogIn))
+                    .label(language::text(cx, "music.spotify.connect"))
+                    .disabled(self.spotify_login)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_spotify_login(cx))),
+            )
+            .when(self.spotify_login, |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(Spinner::new().xsmall().color(ui::accent()))
+                        .child(language::text(cx, "music.spotify.waiting")),
+                )
+            })
+            .when_some(self.note.clone(), |d, (text, ok)| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(if ok { ui::success() } else { ui::danger() })
+                        .child(text),
+                )
+            })
+    }
+
+    /// Attribution for Spotify content shown in the panel.
+    fn render_spotify_attribution(&self, cx: &mut Context<Self>) -> Div {
+        h_flex().w_full().justify_center().child(
+            div()
+                .text_xs()
+                .text_color(ui::faint())
+                .child(language::text(cx, "music.spotify.attribution")),
+        )
     }
 
     /// The equalizer, in a sunken well: bars moving with the music while it
@@ -283,6 +357,10 @@ impl Music {
                             "{} “{mood}”…",
                             language::text(cx, "music.job.composing.prefix")
                         ),
+                        Job::Searching(mood) => format!(
+                            "{} “{mood}”…",
+                            language::text(cx, "music.spotify.job.searching.prefix")
+                        ),
                     }),
                 (None, Some((text, ok))) => div()
                     .text_xs()
@@ -291,20 +369,34 @@ impl Music {
                 (None, None) => div()
                     .text_xs()
                     .text_color(ui::faint())
-                    .child(language::text(cx, "music.mood.hint")),
+                    .child(language::text(
+                        cx,
+                        if self.provider == Provider::Spotify {
+                            "music.spotify.mood.hint"
+                        } else {
+                            "music.mood.hint"
+                        },
+                    )),
             })
     }
 }
 
 impl Render for Music {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let needs_connect = self.provider == Provider::Spotify && !self.spotify_connected;
         v_flex()
             .w_full()
             .p_3()
             .gap_3()
+            .child(self.render_provider(cx))
             .child(self.render_header(cx))
-            .child(self.render_now(cx))
-            .child(self.render_mood(cx))
+            .when(needs_connect, |d| d.child(self.render_spotify_connect(cx)))
+            .when(!needs_connect, |d| {
+                d.child(self.render_now(cx)).child(self.render_mood(cx))
+            })
+            .when(self.provider == Provider::Spotify, |d| {
+                d.child(self.render_spotify_attribution(cx))
+            })
     }
 }
 
