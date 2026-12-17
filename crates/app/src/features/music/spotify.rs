@@ -620,6 +620,17 @@ impl Service<'_> {
         sp::parse_playlist_items(&response.body)
     }
 
+    pub fn queue(&self, now: i64) -> Result<Vec<sp::Track>, SpotifyError> {
+        let response = self.request(
+            "GET",
+            &sp::api_url("/me/player/queue", &[]),
+            None,
+            None,
+            now,
+        )?;
+        sp::parse_queue(&response.body)
+    }
+
     fn play_uris(&self, uris: &[String], now: i64) -> Result<(), SpotifyError> {
         if uris.is_empty() {
             return Err(SpotifyError::Invalid("no track to play".into()));
@@ -649,6 +660,57 @@ pub fn search_playlists(
         transport,
     };
     service.search_playlists(query, SEARCH_LIMIT, now)
+}
+
+/// The playlist URI the current playback runs from, if any.
+pub fn current_playlist_uri(
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<Option<String>, SpotifyError> {
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    Ok(service
+        .playback(now)?
+        .and_then(|playback| playback.context_uri))
+}
+
+/// Load the tracks of a playlist without starting playback.
+pub fn load_playlist(
+    playlist_uri: &str,
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<Vec<sp::Track>, SpotifyError> {
+    let id = sp::playlist_id(playlist_uri)
+        .ok_or_else(|| SpotifyError::Invalid("expected a Spotify playlist URI".into()))?;
+    let token = load_token(token_path).ok_or(SpotifyError::NotConnected)?;
+    if !token.has_scope(sp::PLAYLIST_SCOPE) {
+        return Err(SpotifyError::Unauthorized);
+    }
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    service.playlist_items(id, 100, now)
+}
+
+/// The current playback queue's tracks (currently playing first).
+pub fn queue_tracks(
+    transport: &dyn Transport,
+    token_path: &Path,
+    now: i64,
+) -> Result<Vec<sp::Track>, SpotifyError> {
+    let service = Service {
+        client_id: &client_id(),
+        token_path,
+        transport,
+    };
+    service.queue(now)
 }
 
 /// Fetch the first 100 tracks of a playlist and start playing them in that

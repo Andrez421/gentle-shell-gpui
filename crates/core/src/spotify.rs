@@ -139,6 +139,8 @@ pub struct Playback {
     pub device_name: String,
     pub restricted: bool,
     pub track_uri: Option<String>,
+    /// The playlist URI when playback runs from a playlist context.
+    pub context_uri: Option<String>,
 }
 
 /// One Spotify Connect device from `GET /me/player/devices`.
@@ -247,6 +249,10 @@ pub fn parse_playback(json: &str) -> Result<Option<Playback>, SpotifyError> {
         .map(|percent| (percent / 100.).clamp(0., 1.) as f32)
         .unwrap_or(0.);
     let playing = value["is_playing"].as_bool().unwrap_or(false);
+    let context_uri = value["context"]["uri"]
+        .as_str()
+        .filter(|uri| uri.starts_with("spotify:playlist:"))
+        .map(str::to_string);
     Ok(Some(Playback {
         music: MusicState {
             playing,
@@ -259,6 +265,7 @@ pub fn parse_playback(json: &str) -> Result<Option<Playback>, SpotifyError> {
         device_name,
         restricted,
         track_uri,
+        context_uri,
     }))
 }
 
@@ -362,6 +369,42 @@ pub fn parse_playlist_items(json: &str) -> Result<Vec<Track>, SpotifyError> {
             })
         })
         .collect())
+}
+
+/// Parse `GET /me/player/queue`: the currently playing track (when there
+/// is one) followed by the upcoming tracks.
+pub fn parse_queue(json: &str) -> Result<Vec<Track>, SpotifyError> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| SpotifyError::Invalid(format!("invalid queue response: {error}")))?;
+    let mut tracks = Vec::new();
+    let queue = value["queue"].as_array();
+    for entry in std::iter::once(&value["currently_playing"]).chain(queue.into_iter().flatten()) {
+        let Some(name) = entry["name"].as_str().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let Some(uri) = entry["uri"]
+            .as_str()
+            .filter(|uri| uri.starts_with("spotify:"))
+        else {
+            continue;
+        };
+        let artists = entry["artists"]
+            .as_array()
+            .map(|artists| {
+                artists
+                    .iter()
+                    .filter_map(|artist| artist["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        tracks.push(Track {
+            name: name.to_string(),
+            artists,
+            uri: uri.to_string(),
+        });
+    }
+    Ok(tracks)
 }
 
 /// Parse every playlist a search returns that has a URI, in API order.
@@ -581,6 +624,56 @@ mod tests {
         assert_eq!(playback.device_name, "dev-home-desktop");
         assert!(!playback.restricted);
         assert_eq!(playback.track_uri.as_deref(), Some("spotify:track:t1"));
+        assert_eq!(playback.context_uri, None);
+
+        let with_context = r#"{"is_playing":true,"context":{"type":"playlist","uri":"spotify:playlist:p9"},"item":{"type":"track","name":"Song","uri":"spotify:track:t","artists":[]}}"#;
+        assert_eq!(
+            parse_playback(with_context)
+                .unwrap()
+                .unwrap()
+                .context_uri
+                .as_deref(),
+            Some("spotify:playlist:p9")
+        );
+        let album_context = r#"{"is_playing":true,"context":{"type":"album","uri":"spotify:album:a1"},"item":{"type":"track","name":"Song","uri":"spotify:track:t","artists":[]}}"#;
+        assert_eq!(
+            parse_playback(album_context).unwrap().unwrap().context_uri,
+            None
+        );
+    }
+
+    #[test]
+    fn queue_parses_current_and_upcoming_tracks() {
+        let json = r#"{"currently_playing":{"name":"Now","uri":"spotify:track:n","artists":[{"name":"A"}]},"queue":[{"name":"Next","uri":"spotify:track:x","artists":[{"name":"B"},{"name":"C"}]},{"name":"Episode","uri":"spotify:episode:e"}]}"#;
+        assert_eq!(
+            parse_queue(json).unwrap(),
+            vec![
+                Track {
+                    name: "Now".into(),
+                    artists: "A".into(),
+                    uri: "spotify:track:n".into(),
+                },
+                Track {
+                    name: "Next".into(),
+                    artists: "B, C".into(),
+                    uri: "spotify:track:x".into(),
+                },
+                Track {
+                    name: "Episode".into(),
+                    artists: String::new(),
+                    uri: "spotify:episode:e".into(),
+                },
+            ]
+        );
+        assert!(
+            parse_queue(r#"{"currently_playing":null,"queue":[]}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            parse_queue("not json"),
+            Err(SpotifyError::Invalid(_))
+        ));
     }
 
     #[test]

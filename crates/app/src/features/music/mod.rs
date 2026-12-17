@@ -220,6 +220,7 @@ pub struct Music {
     spotify_playlist: String,
     spotify_tracks: Vec<Track>,
     playlist_open: bool,
+    spotify_list_auto: bool,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -294,6 +295,7 @@ impl Music {
             spotify_playlist: String::new(),
             spotify_tracks: Vec::new(),
             playlist_open: true,
+            spotify_list_auto: false,
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -434,6 +436,7 @@ impl Music {
         self.spotify_playlist.clear();
         self.spotify_tracks.clear();
         self.playlist_open = true;
+        self.spotify_list_auto = false;
         self.spotify_connected = spotify::connected();
         match (previous, provider) {
             (Provider::Gentle, Provider::Spotify) => {
@@ -525,7 +528,7 @@ impl Music {
                 this.spotify_connected = spotify::connected();
                 match result {
                     Ok(()) => {
-                        this.note = Some((language::text(cx, "music.spotify.connected"), true));
+                        this.note = None;
                         this.send_status(cx);
                     }
                     Err(error) => {
@@ -601,8 +604,10 @@ impl Music {
         }
         let before = (self.state.is_some(), self.playing());
         let mut changed = false;
+        let mut playing_now = false;
         match result {
             Ok(Some(mut state)) => {
+                playing_now = true;
                 if self.provider == Provider::Spotify {
                     state.mood = self.spotify_mood.clone();
                 }
@@ -648,6 +653,55 @@ impl Music {
         if changed {
             cx.notify();
         }
+        if playing_now {
+            self.load_current_spotify_list(cx);
+        }
+    }
+
+    /// Load the current playlist (or queue) without a search, once per
+    /// connection, so the playlist list is visible while something plays.
+    fn load_current_spotify_list(&mut self, cx: &mut Context<Self>) {
+        if self.provider != Provider::Spotify
+            || !self.spotify_connected
+            || self.spotify_list_auto
+            || !self.spotify_tracks.is_empty()
+            || !self.spotify_playlists.is_empty()
+            || self.job.is_some()
+        {
+            return;
+        }
+        self.spotify_list_auto = true;
+        let provider = self.provider;
+        let seq = self.job_seq;
+        cx.spawn(async move |this, cx| {
+            let tracks = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = spotify::token_path() else {
+                        return Vec::new();
+                    };
+                    let now = gentle_core::spotify::now();
+                    if let Ok(Some(uri)) = spotify::current_playlist_uri(&spotify::Ureq, &path, now)
+                        && let Ok(tracks) = spotify::load_playlist(&uri, &spotify::Ureq, &path, now)
+                        && !tracks.is_empty()
+                    {
+                        return tracks;
+                    }
+                    spotify::queue_tracks(&spotify::Ureq, &path, now).unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provider != provider || this.job_seq != seq || tracks.is_empty() {
+                    return;
+                }
+                if this.spotify_tracks.is_empty() {
+                    this.spotify_tracks = tracks;
+                    this.playlist_open = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// A control (`toggle`, `next`, `stop`, `volume`), answered with the new
@@ -880,6 +934,7 @@ impl Music {
         self.spotify_tracks.clear();
         self.spotify_playlist = name.clone();
         self.playlist_open = true;
+        self.spotify_list_auto = true;
         self.job = Some(Job::OpeningPlaylist(name.clone()));
         self.note = None;
         cx.notify();
