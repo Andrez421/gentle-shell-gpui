@@ -28,6 +28,8 @@
 	<string>@MIN_MACOS@</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Gentle Shell uses the microphone to transcribe your dictation into the message draft.</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
