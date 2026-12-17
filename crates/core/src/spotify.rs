@@ -297,10 +297,15 @@ pub fn parse_devices(json: &str) -> Result<Vec<Device>, SpotifyError> {
 /// active unrestricted one, else the first unrestricted one, else none.
 pub fn pick_device_for<'a>(devices: &'a [Device], preferred: Option<&str>) -> Option<&'a Device> {
     if let Some(preferred) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
-        let needle = preferred.to_lowercase();
-        if let Some(device) = devices
-            .iter()
-            .find(|device| !device.is_restricted && device.name.to_lowercase().contains(&needle))
+        let needle = normalize_device_name(preferred);
+        if needle.len() >= 3
+            && let Some(device) = devices.iter().find(|device| {
+                if device.is_restricted {
+                    return false;
+                }
+                let name = normalize_device_name(&device.name);
+                name.len() >= 3 && (name.contains(&needle) || needle.contains(&name))
+            })
         {
             return Some(device);
         }
@@ -320,6 +325,15 @@ pub fn pick_device_for<'a>(devices: &'a [Device], preferred: Option<&str>) -> Op
                 .find(|device| device.is_active && !device.is_restricted)
         })
         .or_else(|| devices.iter().find(|device| !device.is_restricted))
+}
+
+/// Device names compare without spaces, hyphens or case so `MacBook Pro`,
+/// `MacBook-Pro.local` and `macbook-pro.local` are the same machine.
+fn normalize_device_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// [`pick_device_for`] without a preferred local name.
@@ -726,6 +740,24 @@ mod tests {
             parse_search_playlists("not json"),
             Err(SpotifyError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn preferred_device_matches_normalized_machine_names() {
+        let devices = vec![Device {
+            id: "mac".into(),
+            name: "MacBook Pro".into(),
+            is_active: false,
+            is_restricted: false,
+        }];
+        assert_eq!(
+            pick_device_for(&devices, Some("MacBook-Pro.local")).map(|d| d.id.as_str()),
+            Some("mac")
+        );
+        assert_eq!(
+            pick_device_for(&devices, Some("DESKTOP-MO56NOU")).map(|d| d.id.as_str()),
+            Some("mac")
+        );
     }
 
     #[test]

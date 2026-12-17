@@ -29,12 +29,28 @@ const LOGIN_WAIT: Duration = Duration::from_secs(180);
 /// How long a status answer is reused before asking Spotify again.
 const STATUS_CACHE_TTL: Duration = Duration::from_millis(1000);
 
-/// The Client ID from the Spotify developer dashboard, overridable by env.
+/// File in the app data folder with a Client ID that overrides the built-in
+/// one without recompiling (for distributors or a user's own Spotify app).
+pub const CLIENT_ID_FILE: &str = "spotify-client-id";
+
+/// The Client ID from the Spotify developer dashboard, overridable by the
+/// environment or a file in the app data folder.
 pub fn client_id() -> String {
-    std::env::var("GENTLE_SHELL_SPOTIFY_CLIENT_ID")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| sp::DEFAULT_CLIENT_ID.to_string())
+    if let Ok(value) = std::env::var("GENTLE_SHELL_SPOTIFY_CLIENT_ID") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    if let Some(dir) = crate::shared::data_dir::app()
+        && let Ok(value) = std::fs::read_to_string(dir.join(CLIENT_ID_FILE))
+    {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    sp::DEFAULT_CLIENT_ID.to_string()
 }
 
 /// Where the Spotify token lives in this account's app data folder.
@@ -69,6 +85,15 @@ pub fn local_device_name() -> Option<String> {
             std::fs::read_to_string("/etc/hostname")
                 .ok()
                 .map(|name| name.trim().to_string())
+        })
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
         });
     name.filter(|name| !name.trim().is_empty())
 }

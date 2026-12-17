@@ -145,8 +145,9 @@ fn run_request(
     }
 }
 
-/// Read the saved Music provider; Windows defaults to Spotify because
-/// gentle-stream only runs on Unix.
+/// Read the saved Music provider. A fresh install opens on Spotify so the
+/// Music button and Connect Spotify are one click away; Gentle Music stays a
+/// toggle away for whoever installed gentle-stream.
 fn load_provider() -> Provider {
     let saved = crate::shared::data_dir::app().and_then(|dir| {
         crate::shared::themes::read_key(
@@ -156,8 +157,7 @@ fn load_provider() -> Provider {
     });
     match saved {
         Some(value) => Provider::from_settings(Some(&value)),
-        None if !setup::SUPPORTED => Provider::Spotify,
-        None => Provider::Gentle,
+        None => Provider::Spotify,
     }
 }
 
