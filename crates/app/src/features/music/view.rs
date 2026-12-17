@@ -414,30 +414,18 @@ impl Music {
             .gap_2()
             .items_center()
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg())
-                            .truncate()
-                            .child(format!(
-                                "{} ({})",
-                                language::text(cx, "music.spotify.playlist.title"),
-                                self.spotify_tracks.len()
-                            )),
-                    )
-                    .when(!self.spotify_playlist.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .truncate()
-                                .child(self.spotify_playlist.clone()),
-                        )
-                    }),
+                v_flex().flex_1().min_w_0().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::fg())
+                        .truncate()
+                        .child(format!(
+                            "{} ({})",
+                            language::text(cx, "music.spotify.playlist.title"),
+                            self.spotify_tracks.len()
+                        )),
+                ),
             )
             .child(
                 ActionButton::new("music-playlist-toggle")
@@ -475,6 +463,7 @@ impl Music {
                         .w_full()
                         .max_h(px(220.))
                         .overflow_y_scroll()
+                        .track_scroll(&self.playlist_scroll)
                         .gap_0p5()
                         .children(self.spotify_tracks.iter().take(100).enumerate().map(
                             |(index, track)| {

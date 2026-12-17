@@ -215,12 +215,14 @@ pub struct Music {
     login_url: Option<String>,
     login_seq: u64,
     job_seq: u64,
-    spotify_mood: String,
     spotify_playlists: Vec<Playlist>,
-    spotify_playlist: String,
     spotify_tracks: Vec<Track>,
     playlist_open: bool,
     spotify_list_auto: bool,
+    spotify_list_live: bool,
+    spotify_list_refreshing: bool,
+    spotify_now_key: String,
+    playlist_scroll: ScrollHandle,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -290,12 +292,14 @@ impl Music {
             login_url: None,
             login_seq: 0,
             job_seq: 0,
-            spotify_mood: String::new(),
             spotify_playlists: Vec::new(),
-            spotify_playlist: String::new(),
             spotify_tracks: Vec::new(),
             playlist_open: true,
             spotify_list_auto: false,
+            spotify_list_live: false,
+            spotify_list_refreshing: false,
+            spotify_now_key: String::new(),
+            playlist_scroll: ScrollHandle::new(),
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -431,12 +435,13 @@ impl Music {
         self.volume_pending = None;
         self.sliding = false;
         self.volume_touched = None;
-        self.spotify_mood.clear();
         self.spotify_playlists.clear();
-        self.spotify_playlist.clear();
         self.spotify_tracks.clear();
         self.playlist_open = true;
         self.spotify_list_auto = false;
+        self.spotify_list_live = false;
+        self.spotify_list_refreshing = false;
+        self.spotify_now_key.clear();
         self.spotify_connected = spotify::connected();
         match (previous, provider) {
             (Provider::Gentle, Provider::Spotify) => {
@@ -605,11 +610,14 @@ impl Music {
         let before = (self.state.is_some(), self.playing());
         let mut changed = false;
         let mut playing_now = false;
+        let mut track_changed = false;
         match result {
-            Ok(Some(mut state)) => {
+            Ok(Some(state)) => {
                 playing_now = true;
-                if self.provider == Provider::Spotify {
-                    state.mood = self.spotify_mood.clone();
+                let key = format!("{}\u{1f}{}", state.name, state.genre);
+                if provider == Provider::Spotify && key != self.spotify_now_key {
+                    self.spotify_now_key = key;
+                    track_changed = true;
                 }
                 let volume = (state.volume * 100.).round();
                 let slider = self.volume.read(cx).value().start();
@@ -654,23 +662,36 @@ impl Music {
             cx.notify();
         }
         if playing_now {
-            self.load_current_spotify_list(cx);
+            self.load_current_spotify_list(false, cx);
+            if track_changed {
+                self.load_current_spotify_list(true, cx);
+            }
         }
     }
 
-    /// Load the current playlist (or queue) without a search, once per
-    /// connection, so the playlist list is visible while something plays.
-    fn load_current_spotify_list(&mut self, cx: &mut Context<Self>) {
+    /// Load the current playlist (or queue) without a search: once on start
+    /// (`refresh == false`) and again whenever the song changes while the
+    /// list is live (`refresh == true`), so it follows playback.
+    fn load_current_spotify_list(&mut self, refresh: bool, cx: &mut Context<Self>) {
         if self.provider != Provider::Spotify
             || !self.spotify_connected
-            || self.spotify_list_auto
-            || !self.spotify_tracks.is_empty()
             || !self.spotify_playlists.is_empty()
             || self.job.is_some()
+            || self.spotify_list_refreshing
         {
             return;
         }
-        self.spotify_list_auto = true;
+        if refresh {
+            if !self.spotify_list_live || self.spotify_tracks.is_empty() {
+                return;
+            }
+        } else if self.spotify_list_auto || !self.spotify_tracks.is_empty() {
+            return;
+        }
+        if !refresh {
+            self.spotify_list_auto = true;
+        }
+        self.spotify_list_refreshing = true;
         let provider = self.provider;
         let seq = self.job_seq;
         cx.spawn(async move |this, cx| {
@@ -691,11 +712,21 @@ impl Music {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.provider == provider {
+                    this.spotify_list_refreshing = false;
+                }
                 if this.provider != provider || this.job_seq != seq || tracks.is_empty() {
                     return;
                 }
-                if this.spotify_tracks.is_empty() {
+                if refresh {
+                    if !this.spotify_list_live || this.spotify_tracks.is_empty() {
+                        return;
+                    }
                     this.spotify_tracks = tracks;
+                    cx.notify();
+                } else if this.spotify_tracks.is_empty() {
+                    this.spotify_tracks = tracks;
+                    this.spotify_list_live = true;
                     this.playlist_open = true;
                     cx.notify();
                 }
@@ -932,9 +963,9 @@ impl Music {
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         self.spotify_tracks.clear();
-        self.spotify_playlist = name.clone();
         self.playlist_open = true;
         self.spotify_list_auto = true;
+        self.spotify_list_live = false;
         self.job = Some(Job::OpeningPlaylist(name.clone()));
         self.note = None;
         cx.notify();
@@ -957,21 +988,11 @@ impl Music {
                 match result {
                     Ok((tracks, state)) => {
                         this.spotify_tracks = tracks;
-                        this.spotify_playlist = name.clone();
-                        this.spotify_mood = name.clone();
                         this.playlist_open = true;
-                        let note = state.as_ref().map(|state| {
-                            (
-                                format!(
-                                    "{} {}",
-                                    language::text(cx, "music.now_playing.prefix"),
-                                    state.name
-                                ),
-                                true,
-                            )
-                        });
+                        this.spotify_list_auto = true;
+                        this.spotify_list_live = false;
                         this.apply(provider, Ok(state), window, cx);
-                        this.note = note;
+                        this.note = None;
                     }
                     Err(error) => {
                         if matches!(
@@ -997,7 +1018,6 @@ impl Music {
         }
         let provider = self.provider;
         let tracks = self.spotify_tracks.clone();
-        let playlist_name = self.spotify_playlist.clone();
         let track_name = tracks[index].name.clone();
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
@@ -1028,19 +1048,8 @@ impl Music {
                 this.job = None;
                 match result {
                     Ok(state) => {
-                        this.spotify_mood = playlist_name;
-                        let note = state.as_ref().map(|state| {
-                            (
-                                format!(
-                                    "{} {}",
-                                    language::text(cx, "music.now_playing.prefix"),
-                                    state.name
-                                ),
-                                true,
-                            )
-                        });
                         this.apply(provider, Ok(state), window, cx);
-                        this.note = note;
+                        this.note = None;
                     }
                     Err(error) => {
                         if matches!(
@@ -1069,6 +1078,7 @@ impl Music {
             return;
         }
         self.spotify_tracks.swap(index, target as usize);
+        self.spotify_list_live = false;
         cx.notify();
     }
 
@@ -1095,12 +1105,6 @@ impl Music {
         let provider = self.provider;
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
-        let mood_on_success = match &job {
-            Job::Composing(mood) | Job::Searching(mood) | Job::OpeningPlaylist(mood) => {
-                Some(mood.clone())
-            }
-            Job::Starting => None,
-        };
         self.job = Some(job);
         self.note = None;
         cx.notify();
@@ -1141,12 +1145,6 @@ impl Music {
                     Ok(_) => None,
                     Err(error) => Some((error.text(cx), false)),
                 };
-                if result.is_ok()
-                    && this.provider == Provider::Spotify
-                    && let Some(mood) = mood_on_success
-                {
-                    this.spotify_mood = mood;
-                }
                 // Show the new piece now rather than at the next slow poll.
                 this.send_status(cx);
                 cx.notify();
