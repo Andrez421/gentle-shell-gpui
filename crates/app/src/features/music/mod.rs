@@ -196,6 +196,7 @@ pub struct Music {
     /// The player is open: poll faster.
     watching: bool,
     mood: Entity<InputState>,
+    client_id_input: Entity<InputState>,
     volume: Entity<SliderState>,
     /// The user is dragging the volume: the player's value doesn't move it.
     sliding: bool,
@@ -210,6 +211,7 @@ pub struct Music {
     started_here: bool,
     provider: Provider,
     spotify_connected: bool,
+    spotify_client_configured: bool,
     spotify_login: bool,
     login_cancel: Option<Arc<AtomicBool>>,
     login_url: Option<String>,
@@ -227,7 +229,7 @@ pub struct Music {
     _job: Task<()>,
     _status: Task<()>,
     _login: Task<()>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl EventEmitter<MusicChanged> for Music {}
@@ -236,6 +238,7 @@ impl Music {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let provider = load_provider();
         let spotify_connected = spotify::connected();
+        let spotify_client_configured = !spotify::client_id().is_empty();
         let placeholder_key = if provider == Provider::Spotify {
             "music.spotify.mood.placeholder"
         } else {
@@ -243,6 +246,10 @@ impl Music {
         };
         let mood = cx
             .new(|cx| InputState::new(window, cx).placeholder(language::text(cx, placeholder_key)));
+        let client_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language::text(cx, "music.spotify.client.placeholder"))
+        });
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -256,6 +263,15 @@ impl Music {
                     this.submit_mood(window, cx);
                 }
             }),
+            cx.subscribe_in(
+                &client_id_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.save_spotify_client_id(window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
                 let (value, done) = match event {
                     SliderEvent::Change(value) => (value.start(), false),
@@ -279,6 +295,7 @@ impl Music {
             note: None,
             watching: false,
             mood,
+            client_id_input,
             volume,
             sliding: false,
             volume_in_flight: false,
@@ -287,6 +304,7 @@ impl Music {
             started_here: false,
             provider,
             spotify_connected,
+            spotify_client_configured,
             spotify_login: false,
             login_cancel: None,
             login_url: None,
@@ -368,6 +386,7 @@ impl Music {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.spotify_connected = spotify::connected();
+                this.spotify_client_configured = !spotify::client_id().is_empty();
                 if !status.usable() && this.provider == Provider::Gentle {
                     this.state = None;
                 }
@@ -443,6 +462,7 @@ impl Music {
         self.spotify_list_refreshing = false;
         self.spotify_now_key.clear();
         self.spotify_connected = spotify::connected();
+        self.spotify_client_configured = !spotify::client_id().is_empty();
         match (previous, provider) {
             (Provider::Gentle, Provider::Spotify) => {
                 if (self.started_here || was_playing) && setup::player().is_some() {
@@ -481,6 +501,12 @@ impl Music {
             return;
         }
         let client_id = spotify::client_id();
+        if client_id.is_empty() {
+            self.note = Some((language::text(cx, "music.spotify.client.missing"), false));
+            self.spotify_client_configured = false;
+            cx.notify();
+            return;
+        }
         let (url, login) =
             match spotify::start_login(&client_id, gentle_core::spotify::REDIRECT_URI) {
                 Ok(pair) => pair,
@@ -544,6 +570,33 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+
+    /// Save the Spotify Client ID pasted into the setup field; the panel then
+    /// shows Connect Spotify without restarting the app.
+    fn save_spotify_client_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.client_id_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        match spotify::save_client_id(&raw) {
+            Ok(_) => {
+                self.client_id_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.spotify_client_configured = true;
+                self.spotify_connected = spotify::connected();
+                self.note = Some((language::text(cx, "music.spotify.client.saved"), true));
+            }
+            Err(_) => {
+                self.note = Some((language::text(cx, "music.spotify.client.invalid"), false));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the Spotify Developer Dashboard to create the user's own app.
+    fn open_spotify_dashboard(&mut self, cx: &mut Context<Self>) {
+        cx.open_url("https://developer.spotify.com/dashboard");
     }
 
     /// Open the pending Spotify consent URL again: the browser may have put

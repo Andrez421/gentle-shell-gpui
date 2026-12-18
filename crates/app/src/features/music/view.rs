@@ -64,7 +64,9 @@ impl Music {
                 ),
                 Provider::Spotify => (
                     language::text(cx, "music.spotify.title"),
-                    if self.spotify_connected {
+                    if !self.spotify_client_configured {
+                        language::text(cx, "music.spotify.client.subtitle")
+                    } else if self.spotify_connected {
                         language::text(cx, "music.spotify.subtitle")
                     } else {
                         language::text(cx, "music.spotify.connect_hint")
@@ -135,6 +137,68 @@ impl Music {
                 this.set_provider(Provider::ALL[*index], window, cx);
             }),
         ))
+    }
+
+    /// First-run Spotify setup: each user creates their own Spotify app and
+    /// pastes its Client ID here; the redirect URI below goes in that app.
+    fn render_spotify_client_setup(&self, cx: &mut Context<Self>) -> Div {
+        let step = |text: String| div().w_full().text_xs().text_color(ui::muted()).child(text);
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(step(language::text(cx, "music.spotify.client.step1")))
+            .child(step(language::text(cx, "music.spotify.client.step2")))
+            .child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ui::well())
+                    .font_family(ui::mono())
+                    .text_xs()
+                    .text_color(ui::fg())
+                    .child("http://127.0.0.1:8888/callback"),
+            )
+            .child(step(language::text(cx, "music.spotify.client.step3")))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        ui::field().flex_1().child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.client_id_input).appearance(false).small()),
+                        ),
+                    )
+                    .child(
+                        ActionButton::new("music-spotify-client-save")
+                            .small()
+                            .primary()
+                            .label(language::text(cx, "music.spotify.client.save"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_spotify_client_id(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                ActionButton::new("music-spotify-dashboard")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::ArrowUpRight))
+                    .label(language::text(cx, "music.spotify.client.dashboard"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_spotify_dashboard(cx))),
+            )
+            .when_some(self.note.clone(), |d, (text, ok)| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(if ok { ui::success() } else { ui::danger() })
+                        .child(text),
+                )
+            })
     }
 
     /// Spotify login: open consent in the browser and wait for the loopback.
@@ -618,18 +682,24 @@ impl Music {
 
 impl Render for Music {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let needs_connect = self.provider == Provider::Spotify && !self.spotify_connected;
+        let spotify = self.provider == Provider::Spotify;
+        let needs_client = spotify && !self.spotify_client_configured;
+        let needs_connect = spotify && self.spotify_client_configured && !self.spotify_connected;
+        let playing = !needs_client && !needs_connect;
         v_flex()
             .w_full()
             .p_3()
             .gap_3()
             .child(self.render_provider(cx))
             .child(self.render_header(cx))
+            .when(needs_client, |d| {
+                d.child(self.render_spotify_client_setup(cx))
+            })
             .when(needs_connect, |d| d.child(self.render_spotify_connect(cx)))
-            .when(!needs_connect, |d| {
+            .when(playing, |d| {
                 d.child(self.render_now(cx)).child(self.render_mood(cx))
             })
-            .when(self.provider == Provider::Spotify, |d| {
+            .when(spotify && !needs_client, |d| {
                 d.child(self.render_spotify_attribution(cx))
             })
     }
