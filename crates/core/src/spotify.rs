@@ -38,15 +38,17 @@ pub enum Provider {
     #[default]
     Gentle,
     Spotify,
+    Youtube,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Gentle, Provider::Spotify];
+    pub const ALL: [Provider; 3] = [Provider::Gentle, Provider::Spotify, Provider::Youtube];
 
     pub fn id(self) -> &'static str {
         match self {
             Provider::Gentle => "gentle",
             Provider::Spotify => "spotify",
+            Provider::Youtube => "youtube",
         }
     }
 
@@ -54,6 +56,7 @@ impl Provider {
     pub fn from_settings(value: Option<&Value>) -> Self {
         match value.and_then(Value::as_str) {
             Some("spotify") => Provider::Spotify,
+            Some("youtube") => Provider::Youtube,
             _ => Provider::Gentle,
         }
     }
@@ -572,11 +575,18 @@ mod tests {
 
     #[test]
     fn provider_round_trips_through_settings() {
-        assert_eq!(Provider::ALL, [Provider::Gentle, Provider::Spotify]);
+        assert_eq!(
+            Provider::ALL,
+            [Provider::Gentle, Provider::Spotify, Provider::Youtube]
+        );
         assert_eq!(Provider::from_settings(None), Provider::Gentle);
         assert_eq!(
             Provider::from_settings(Some(&Value::String("spotify".into()))),
             Provider::Spotify
+        );
+        assert_eq!(
+            Provider::from_settings(Some(&Value::String("youtube".into()))),
+            Provider::Youtube
         );
         assert_eq!(
             Provider::from_settings(Some(&Value::String("weird".into()))),
@@ -585,6 +595,10 @@ mod tests {
         assert_eq!(
             Provider::Spotify.to_settings(),
             Value::String("spotify".into())
+        );
+        assert_eq!(
+            Provider::Youtube.to_settings(),
+            Value::String("youtube".into())
         );
         assert_eq!(
             Provider::Gentle.to_settings(),
