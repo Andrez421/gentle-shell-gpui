@@ -16,8 +16,6 @@ use crate::music::MusicState;
 
 /// The app settings key holding the chosen Music provider.
 pub const SETTINGS_KEY: &str = "musicProvider";
-/// The Spotify app Client ID (Personal tier; not a secret with PKCE).
-pub const DEFAULT_CLIENT_ID: &str = "15adeb22389244c7aeb5dd7935dda045";
 /// Loopback redirect URI registered on the Spotify app.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 /// The loopback port the redirect URI names.

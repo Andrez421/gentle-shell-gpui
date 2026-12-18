@@ -29,12 +29,11 @@ const LOGIN_WAIT: Duration = Duration::from_secs(180);
 /// How long a status answer is reused before asking Spotify again.
 const STATUS_CACHE_TTL: Duration = Duration::from_millis(1000);
 
-/// File in the app data folder with a Client ID that overrides the built-in
-/// one without recompiling (for distributors or a user's own Spotify app).
+/// File in the app data folder with the user's own Spotify Client ID.
 pub const CLIENT_ID_FILE: &str = "spotify-client-id";
 
-/// The Client ID from the Spotify developer dashboard, overridable by the
-/// environment or a file in the app data folder.
+/// The user's Spotify Client ID from the environment or the app data file;
+/// empty when they have not configured their own Spotify app yet.
 pub fn client_id() -> String {
     if let Ok(value) = std::env::var("GENTLE_SHELL_SPOTIFY_CLIENT_ID") {
         let value = value.trim();
@@ -50,7 +49,25 @@ pub fn client_id() -> String {
             return value.to_string();
         }
     }
-    sp::DEFAULT_CLIENT_ID.to_string()
+    String::new()
+}
+
+/// Save the user's Spotify Client ID in the app data folder; returns the
+/// trimmed ID or a validation/IO message.
+pub fn save_client_id(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let valid = (16..=64).contains(&value.len())
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric());
+    if !valid {
+        return Err("a Spotify Client ID has 16 to 64 letters or digits".into());
+    }
+    let dir = crate::shared::data_dir::app().ok_or_else(|| "no app data folder".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::write(dir.join(CLIENT_ID_FILE), format!("{value}\n"))
+        .map_err(|error| error.to_string())?;
+    Ok(value.to_string())
 }
 
 /// Where the Spotify token lives in this account's app data folder.
