@@ -63,6 +63,18 @@ pub fn connected() -> bool {
     token_path().and_then(|path| load_token(&path)).is_some()
 }
 
+/// Put the bundled Spotify logo in the app data folder once and return its
+/// path, for the panel's attribution row.
+pub fn logo_path() -> Option<PathBuf> {
+    let dir = crate::shared::data_dir::app()?;
+    let path = dir.join("spotify-logo.png");
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, include_bytes!("../../../assets/spotify-logo.png")).ok()?;
+    }
+    Some(path)
+}
+
 /// How many playlists a search lists in the panel (the API allows 1–10).
 pub const SEARCH_LIMIT: u8 = 8;
 

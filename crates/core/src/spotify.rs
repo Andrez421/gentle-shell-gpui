@@ -160,6 +160,14 @@ pub struct Playlist {
     pub owner: String,
 }
 
+/// The open.spotify.com URL for a `spotify:<type>:<id>` URI.
+pub fn spotify_web_url(uri: &str) -> String {
+    match uri.strip_prefix("spotify:") {
+        Some(path) => format!("https://open.spotify.com/{}", path.replace(':', "/")),
+        None => uri.to_string(),
+    }
+}
+
 /// One track of a playlist, for the ordered playback list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
@@ -253,12 +261,17 @@ pub fn parse_playback(json: &str) -> Result<Option<Playback>, SpotifyError> {
         .as_str()
         .filter(|uri| uri.starts_with("spotify:playlist:"))
         .map(str::to_string);
+    let link = track_uri
+        .as_deref()
+        .map(spotify_web_url)
+        .unwrap_or_default();
     Ok(Some(Playback {
         music: MusicState {
             playing,
             volume,
             name,
             genre: artists,
+            link,
             ..MusicState::default()
         },
         device_id,
@@ -638,6 +651,7 @@ mod tests {
         assert_eq!(playback.device_name, "dev-home-desktop");
         assert!(!playback.restricted);
         assert_eq!(playback.track_uri.as_deref(), Some("spotify:track:t1"));
+        assert_eq!(playback.music.link, "https://open.spotify.com/track/t1");
         assert_eq!(playback.context_uri, None);
 
         let with_context = r#"{"is_playing":true,"context":{"type":"playlist","uri":"spotify:playlist:p9"},"item":{"type":"track","name":"Song","uri":"spotify:track:t","artists":[]}}"#;

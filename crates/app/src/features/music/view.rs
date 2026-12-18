@@ -181,14 +181,35 @@ impl Music {
             })
     }
 
-    /// Attribution for Spotify content shown in the panel.
+    /// Attribution for Spotify content shown in the panel: the Spotify logo
+    /// beside the text, clickable to open the current track on Spotify.
     fn render_spotify_attribution(&self, cx: &mut Context<Self>) -> Div {
-        h_flex().w_full().justify_center().child(
-            div()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, "music.spotify.attribution")),
-        )
+        let label = language::text(cx, "music.spotify.attribution");
+        let clickable = self
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.link.is_empty());
+        let row = h_flex()
+            .id("music-spotify-attribution")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .gap_1()
+            .items_center()
+            .rounded_md()
+            .px_1()
+            .py(px(2.))
+            .text_xs()
+            .text_color(ui::faint())
+            .when(clickable, |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_spotify_link(cx)))
+            })
+            .when_some(super::spotify::logo_path(), |d, path| {
+                d.child(img(path).size(px(13.)).flex_none())
+            })
+            .child(label);
+        h_flex().w_full().justify_center().child(row)
     }
 
     /// The equalizer, in a sunken well: bars moving with the music while it

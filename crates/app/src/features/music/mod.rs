@@ -554,6 +554,21 @@ impl Music {
         }
     }
 
+    /// Open the current track on open.spotify.com (the attribution link).
+    fn open_spotify_link(&mut self, cx: &mut Context<Self>) {
+        if self.provider != Provider::Spotify {
+            return;
+        }
+        if let Some(link) = self
+            .state
+            .as_ref()
+            .map(|state| state.link.clone())
+            .filter(|link| !link.is_empty())
+        {
+            cx.open_url(&link);
+        }
+    }
+
     /// Use the existing provider workflow, never a chat prompt.
     pub fn run_command(&mut self, args: &str, cx: &mut Context<Self>) {
         match args.trim() {

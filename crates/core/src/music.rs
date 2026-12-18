@@ -36,6 +36,8 @@ pub struct MusicState {
     /// The words that steered it ("rainy night in a small café"), if any.
     pub mood: String,
     pub genre: String,
+    /// Spotify Web link for the current track (empty for gentle-stream).
+    pub link: String,
     /// Not part of the ctl snapshot; kept so the UI degrades to empty.
     pub key: String,
     pub mode: String,
@@ -112,6 +114,7 @@ fn state_of(value: &Value) -> MusicState {
         name: value["name"].as_str().unwrap_or_default().to_string(),
         mood: value["mood"].as_str().unwrap_or_default().to_string(),
         genre: value["genre"].as_str().unwrap_or_default().to_string(),
+        link: String::new(),
         // The snapshot carries no key/mode/bpm/spectrum: degrade, never invent.
         key: String::new(),
         mode: String::new(),
