@@ -307,21 +307,45 @@ def playlists():
     ok(playlists=out)
 
 
+
 def playlist(playlist_id):
     if not playlist_id:
         fail("missing playlist id", code="helper")
     yt = client(required=False)
+    data = None
+    title = ""
+    tracks_raw = []
+    last_error = None
+
+    def try_playlist(pid):
+        nonlocal data, title, tracks_raw
+        got = yt.get_playlist(pid, limit=100)
+        data = got
+        title = str(got.get("title") or "")
+        tracks_raw = got.get("tracks") or []
+
     try:
-        try:
-            data = yt.get_playlist(playlist_id, limit=100)
-        except Exception:
-            if playlist_id.startswith("VL"):
-                raise
-            data = yt.get_playlist("VL" + playlist_id, limit=100)
+        try_playlist(playlist_id)
     except Exception as exc:
-        fail(clean(exc), code="helper")
+        last_error = exc
+        if not playlist_id.startswith("VL"):
+            try:
+                try_playlist("VL" + playlist_id)
+            except Exception as exc2:
+                last_error = exc2
+    if data is None:
+        # Auto-generated mixes/radios (RDEM…) use the watch-playlist renderer
+        # instead of the normal playlist page; ytmusicapi.get_playlist fails
+        # parsing those. get_watch_playlist returns their tracks.
+        try:
+            watch = yt.get_watch_playlist(playlistId=playlist_id, limit=100)
+            tracks_raw = watch.get("tracks") or []
+            title = ""
+        except Exception:
+            fail(clean(last_error) if last_error else "playlist unavailable", code="helper")
+
     tracks = []
-    for item in (data.get("tracks") or []):
+    for item in tracks_raw:
         if item.get("isAvailable") is False:
             continue
         vid = item.get("videoId")
@@ -332,7 +356,7 @@ def playlist(playlist_id):
             name = artist.get("name") if isinstance(artist, dict) else str(artist)
             if name:
                 artists.append(str(name))
-        duration = item.get("duration") or ""
+        duration = item.get("duration") or item.get("length") or ""
         if not duration and item.get("duration_seconds"):
             secs = int(item.get("duration_seconds") or 0)
             duration = f"{secs // 60}:{secs % 60:02d}"
@@ -342,8 +366,7 @@ def playlist(playlist_id):
             "artists": ", ".join(artists),
             "duration": str(duration),
         })
-    ok(title=str(data.get("title") or ""), tracks=tracks)
-
+    ok(title=title, tracks=tracks)
 
 def search(query):
     if not query.strip():
@@ -364,6 +387,35 @@ def search(query):
     ok(playlists=out)
 
 
+
+def _resolve_stream(ytdlp, video_id, use_cookies):
+    cmd = [ytdlp, "--no-warnings", "--no-playlist", "-f", "bestaudio/best", "-j"]
+    path = cookies_file()
+    if use_cookies and path and os.path.isfile(path):
+        cmd += ["--cookies", path]
+    cmd.append(f"https://music.youtube.com/watch?v={video_id}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        return None, ("yt-dlp timed out", "timeout")
+    except Exception as exc:
+        return None, (clean(exc), "helper")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, (detail[-1] if detail else "yt-dlp failed", "helper")
+    try:
+        info = json.loads(proc.stdout)
+    except Exception:
+        return None, ("yt-dlp returned invalid metadata", "helper")
+    formats = info.get("requested_formats") or [info]
+    fmt = next((f for f in formats if isinstance(f, dict) and f.get("url")), None)
+    if not fmt:
+        return None, ("yt-dlp returned no audio URL", "helper")
+    headers = fmt.get("http_headers") or {}
+    ua = headers.get("User-Agent") or headers.get("user-agent") or ""
+    return (fmt["url"], str(ua)), None
+
+
 def stream(video_id):
     if not video_id:
         fail("missing video id", code="helper")
@@ -375,32 +427,21 @@ def stream(video_id):
     )
     if not ytdlp:
         fail("yt-dlp", code="missing_dep")
-    cmd = [ytdlp, "--no-warnings", "--no-playlist", "-f", "bestaudio/best", "-j"]
-    path = cookies_file()
-    if path and os.path.isfile(path):
-        cmd += ["--cookies", path]
-    cmd.append(f"https://music.youtube.com/watch?v={video_id}")
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-    except subprocess.TimeoutExpired:
-        fail("yt-dlp timed out", code="timeout")
-    except Exception as exc:
-        fail(clean(exc), code="helper")
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        fail(detail[-1] if detail else "yt-dlp failed", code="helper")
-    try:
-        info = json.loads(proc.stdout)
-    except Exception:
-        fail("yt-dlp returned invalid metadata", code="helper")
-    formats = info.get("requested_formats") or [info]
-    fmt = next((f for f in formats if isinstance(f, dict) and f.get("url")), None)
-    if not fmt:
-        fail("yt-dlp returned no audio URL", code="helper")
-    headers = fmt.get("http_headers") or {}
-    ua = headers.get("User-Agent") or headers.get("user-agent") or ""
-    ok(url=fmt["url"], user_agent=str(ua))
-
+    # Public tracks resolve best without account cookies: with them yt-dlp
+    # prefers web/tv clients that currently require SABR/PO tokens and return
+    # no audio formats. Keep the cookies fallback for private tracks.
+    attempts = [False, True]
+    last = None
+    for use_cookies in attempts:
+        resolved, error = _resolve_stream(ytdlp, video_id, use_cookies)
+        if resolved:
+            url, ua = resolved
+            ok(url=url, user_agent=ua)
+        last = error
+    if last:
+        message, code = last
+        fail(message, code=code)
+    fail("yt-dlp returned no audio URL", code="helper")
 
 def main():
     args = sys.argv[1:]
