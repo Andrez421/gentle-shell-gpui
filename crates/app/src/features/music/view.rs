@@ -5,7 +5,7 @@
 use crate::shared::button::ActionButton;
 use gentle_core::spotify::Provider;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
@@ -72,6 +72,14 @@ impl Music {
                         language::text(cx, "music.spotify.connect_hint")
                     },
                 ),
+                Provider::Youtube => (
+                    language::text(cx, "music.youtube.title"),
+                    if self.youtube_connected {
+                        language::text(cx, "music.youtube.subtitle")
+                    } else {
+                        language::text(cx, "music.youtube.connect_hint")
+                    },
+                ),
             },
         };
         h_flex()
@@ -125,6 +133,7 @@ impl Music {
         let labels: Vec<String> = [
             language::text(cx, "music.provider.gentle"),
             language::text(cx, "music.provider.spotify"),
+            language::text(cx, "music.provider.youtube"),
         ]
         .to_vec();
         let selected = Provider::ALL.iter().position(|p| *p == self.provider);
@@ -276,6 +285,396 @@ impl Music {
         h_flex().w_full().justify_center().child(row)
     }
 
+    /// YouTube Music setup. Primary flow: open music.youtube.com, sign in,
+    /// then Connect reads the browser's YouTube session (one click, like
+    /// Spotify). Manual request headers stay as a fallback.
+    fn render_youtube_setup(&self, cx: &mut Context<Self>) -> Div {
+        let step = |text: String| div().w_full().text_xs().text_color(ui::muted()).child(text);
+        let note = self.note.clone();
+        if !self.youtube_manual {
+            return v_flex()
+                .w_full()
+                .gap_2()
+                .child(step(language::text(cx, "music.youtube.setup.step1")))
+                .child(step(language::text(cx, "music.youtube.setup.step2")))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            ActionButton::new("music-youtube-connect")
+                                .small()
+                                .primary()
+                                .icon(Icon::new(IconName::LogIn))
+                                .label(language::text(cx, "music.youtube.setup.connect"))
+                                .disabled(self.youtube_busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.connect_youtube_browser(cx)),
+                                ),
+                        )
+                        .child(
+                            ActionButton::new("music-youtube-open")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::ArrowUpRight))
+                                .label(language::text(cx, "music.youtube.setup.open"))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_youtube_music(cx)),
+                                ),
+                        )
+                        .when(self.youtube_connected, |d| {
+                            d.child(
+                                ActionButton::new("music-youtube-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(language::text(cx, "music.youtube.setup.cancel"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_youtube_setup(window, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .when(self.youtube_busy, |d| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(Spinner::new().xsmall().color(ui::accent()))
+                            .child(language::text(cx, "music.youtube.setup.busy")),
+                    )
+                })
+                .when_some(note, |d, (text, ok)| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(if ok { ui::success() } else { ui::danger() })
+                            .child(text),
+                    )
+                })
+                .child(
+                    ActionButton::new("music-youtube-manual-open")
+                        .ghost()
+                        .xsmall()
+                        .label(language::text(cx, "music.youtube.setup.manual"))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_youtube_manual(cx))),
+                );
+        }
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(step(language::text(cx, "music.youtube.setup.manual.step1")))
+            .child(step(language::text(cx, "music.youtube.setup.manual.step2")))
+            .child(step(language::text(cx, "music.youtube.setup.manual.step3")))
+            .child(
+                ui::field().h_auto().py_1p5().items_start().child(
+                    Textarea::new(&self.youtube_headers_input)
+                        .appearance(false)
+                        .h(px(92.)),
+                ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        ActionButton::new("music-youtube-manual-connect")
+                            .small()
+                            .primary()
+                            .icon(Icon::new(IconName::LogIn))
+                            .label(language::text(cx, "music.youtube.setup.manual.connect"))
+                            .disabled(self.youtube_busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_youtube_headers(window, cx)
+                            })),
+                    )
+                    .child(
+                        ActionButton::new("music-youtube-open")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::ArrowUpRight))
+                            .label(language::text(cx, "music.youtube.setup.open"))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_youtube_music(cx))),
+                    )
+                    .child(
+                        ActionButton::new("music-youtube-manual-back")
+                            .ghost()
+                            .small()
+                            .label(language::text(cx, "music.youtube.setup.manual.back"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_youtube_manual(window, cx)
+                            })),
+                    ),
+            )
+            .when(self.youtube_busy, |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(Spinner::new().xsmall().color(ui::accent()))
+                        .child(language::text(cx, "music.youtube.setup.busy")),
+                )
+            })
+            .when_some(note, |d, (text, ok)| {
+                d.child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(if ok { ui::success() } else { ui::danger() })
+                        .child(text),
+                )
+            })
+    }
+
+    /// Attribution for YouTube Music content: links to the current track.
+    fn render_youtube_attribution(&self, cx: &mut Context<Self>) -> Div {
+        let label = language::text(cx, "music.youtube.attribution");
+        let clickable = self
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.link.is_empty());
+        let row = h_flex()
+            .id("music-youtube-attribution")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .gap_1()
+            .items_center()
+            .rounded_md()
+            .px_1()
+            .py(px(2.))
+            .text_xs()
+            .text_color(ui::faint())
+            .when(clickable, |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_youtube_link(cx)))
+            })
+            .child(Icon::new(IconName::Music).small())
+            .child(label);
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .child(h_flex().w_full().justify_center().child(row))
+            .child(
+                ActionButton::new("music-youtube-change-session")
+                    .ghost()
+                    .xsmall()
+                    .label(language::text(cx, "music.youtube.setup.change"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_youtube_setup(cx))),
+            )
+    }
+
+    /// The YouTube Music playlists (library or search results); clicking one
+    /// loads its songs and starts playback.
+    fn render_youtube_playlists(&self, cx: &mut Context<Self>) -> Div {
+        let list =
+            v_flex()
+                .id("youtube-playlists")
+                .w_full()
+                .pr_1()
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .track_scroll(&self.playlist_scroll)
+                .gap_0p5()
+                .children(self.youtube_playlists.iter().take(100).enumerate().map(
+                    |(i, playlist)| {
+                        let id = playlist.id.clone();
+                        let name = playlist.title.clone();
+                        let mut meta = Vec::new();
+                        if !playlist.author.is_empty() {
+                            meta.push(playlist.author.clone());
+                        }
+                        if !playlist.count.is_empty() {
+                            meta.push(playlist.count.clone());
+                        }
+                        let meta = meta.join(" · ");
+                        h_flex()
+                            .id(("youtube-playlist", i))
+                            .role(Role::Button)
+                            .aria_label(playlist.title.clone())
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(ui::surface_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_youtube_playlist(id.clone(), name.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::Music).small().text_color(ui::faint()))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ui::fg())
+                                            .truncate()
+                                            .child(playlist.title.clone()),
+                                    )
+                                    .when(!meta.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ui::muted())
+                                                .truncate()
+                                                .child(meta.clone()),
+                                        )
+                                    }),
+                            )
+                    },
+                ));
+        v_flex()
+            .w_full()
+            .gap_0p5()
+            .child(
+                div()
+                    .px_1()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(language::text(cx, "music.youtube.playlists.title")),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(list)
+                    .vertical_scrollbar(&self.playlist_scroll),
+            )
+    }
+
+    /// The songs of the YouTube Music playlist being played.
+    fn render_youtube_playlist(&self, cx: &mut Context<Self>) -> Div {
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg())
+                            .truncate()
+                            .child(format!(
+                                "{} ({})",
+                                language::text(cx, "music.spotify.playlist.title"),
+                                self.youtube_tracks.len()
+                            )),
+                    )
+                    .when(!self.youtube_playlist_name.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .truncate()
+                                .child(self.youtube_playlist_name.clone()),
+                        )
+                    }),
+            )
+            .child(
+                ActionButton::new("music-youtube-library")
+                    .ghost()
+                    .xsmall()
+                    .label(language::text(cx, "music.youtube.playlists.button"))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_youtube_library(cx))),
+            )
+            .child(
+                ActionButton::new("music-playlist-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if self.playlist_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    }))
+                    .label(language::text(
+                        cx,
+                        if self.playlist_open {
+                            "music.spotify.playlist.hide"
+                        } else {
+                            "music.spotify.playlist.show"
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_playlist(cx))),
+            );
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(header)
+            .when(self.playlist_open, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::faint())
+                        .child(language::text(cx, "music.spotify.playlist.hint")),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            v_flex()
+                                .id("youtube-playlist-tracks")
+                                .w_full()
+                                .pr_1()
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.playlist_scroll)
+                                .gap_0p5()
+                                .children(self.youtube_tracks.iter().take(100).enumerate().map(
+                                    |(index, track)| {
+                                        let details = track.details();
+                                        v_flex()
+                                            .id(("youtube-track", index))
+                                            .role(Role::Button)
+                                            .aria_label(track.title.clone())
+                                            .w_full()
+                                            .min_w_0()
+                                            .px_1()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(ui::surface_hover()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.play_youtube_track(index, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ui::fg())
+                                                    .truncate()
+                                                    .child(track.title.clone()),
+                                            )
+                                            .when(!details.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(ui::muted())
+                                                        .truncate()
+                                                        .child(details),
+                                                )
+                                            })
+                                    },
+                                )),
+                        )
+                        .vertical_scrollbar(&self.playlist_scroll),
+                )
+            })
+    }
+
     /// The equalizer, in a sunken well: bars moving with the music while it
     /// plays (at the slow live rate, still with reduced motion), resting low
     /// when paused.
@@ -422,10 +821,9 @@ impl Music {
             .child(
                 ui::field()
                     .child(
-                        Icon::new(if self.provider == Provider::Spotify {
-                            IconName::Search
-                        } else {
-                            IconName::Sparkles
+                        Icon::new(match self.provider {
+                            Provider::Gentle => IconName::Sparkles,
+                            Provider::Spotify | Provider::Youtube => IconName::Search,
                         })
                         .small()
                         .text_color(ui::faint()),
@@ -459,12 +857,20 @@ impl Music {
                         ),
                         Job::Searching(mood) => format!(
                             "{} “{mood}”…",
-                            language::text(cx, "music.spotify.job.searching.prefix")
+                            language::text(
+                                cx,
+                                if self.provider == Provider::Youtube {
+                                    "music.youtube.job.searching.prefix"
+                                } else {
+                                    "music.spotify.job.searching.prefix"
+                                }
+                            )
                         ),
                         Job::OpeningPlaylist(name) => format!(
                             "{} “{name}”…",
                             language::text(cx, "music.spotify.job.opening.prefix")
                         ),
+                        Job::YoutubeLibrary => language::text(cx, "music.youtube.job.playlists"),
                     }),
                 (None, Some((text, ok))) => div()
                     .text_xs()
@@ -475,19 +881,32 @@ impl Music {
                     .text_color(ui::faint())
                     .child(language::text(
                         cx,
-                        if self.provider == Provider::Spotify {
-                            "music.spotify.mood.hint"
-                        } else {
-                            "music.mood.hint"
+                        match self.provider {
+                            Provider::Gentle => "music.mood.hint",
+                            Provider::Spotify => "music.spotify.mood.hint",
+                            Provider::Youtube => "music.youtube.mood.hint",
                         },
                     )),
             })
-            .when(!self.spotify_playlists.is_empty(), |d| {
-                d.child(self.render_spotify_playlists(cx))
-            })
             .when(
-                self.spotify_playlists.is_empty() && !self.spotify_tracks.is_empty(),
+                self.provider == Provider::Spotify && !self.spotify_playlists.is_empty(),
+                |d| d.child(self.render_spotify_playlists(cx)),
+            )
+            .when(
+                self.provider == Provider::Spotify
+                    && self.spotify_playlists.is_empty()
+                    && !self.spotify_tracks.is_empty(),
                 |d| d.child(self.render_spotify_playlist(cx)),
+            )
+            .when(
+                self.provider == Provider::Youtube && !self.youtube_playlists.is_empty(),
+                |d| d.child(self.render_youtube_playlists(cx)),
+            )
+            .when(
+                self.provider == Provider::Youtube
+                    && self.youtube_playlists.is_empty()
+                    && !self.youtube_tracks.is_empty(),
+                |d| d.child(self.render_youtube_playlist(cx)),
             )
     }
 
@@ -683,9 +1102,11 @@ impl Music {
 impl Render for Music {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let spotify = self.provider == Provider::Spotify;
+        let youtube = self.provider == Provider::Youtube;
         let needs_client = spotify && !self.spotify_client_configured;
         let needs_connect = spotify && self.spotify_client_configured && !self.spotify_connected;
-        let playing = !needs_client && !needs_connect;
+        let youtube_needs_setup = youtube && (!self.youtube_connected || self.youtube_setup_open);
+        let playing = !needs_client && !needs_connect && !youtube_needs_setup;
         v_flex()
             .w_full()
             .p_3()
@@ -696,11 +1117,17 @@ impl Render for Music {
                 d.child(self.render_spotify_client_setup(cx))
             })
             .when(needs_connect, |d| d.child(self.render_spotify_connect(cx)))
+            .when(youtube_needs_setup, |d| {
+                d.child(self.render_youtube_setup(cx))
+            })
             .when(playing, |d| {
                 d.child(self.render_now(cx)).child(self.render_mood(cx))
             })
             .when(spotify && !needs_client, |d| {
                 d.child(self.render_spotify_attribution(cx))
+            })
+            .when(youtube && !youtube_needs_setup, |d| {
+                d.child(self.render_youtube_attribution(cx))
             })
     }
 }

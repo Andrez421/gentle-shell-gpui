@@ -17,6 +17,7 @@
 mod client;
 mod spotify;
 mod view;
+mod youtube;
 
 pub use view::title_button;
 
@@ -27,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
 use gentle_core::spotify::{Playlist, Provider, SpotifyError, Track};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gentle_core::ytmusic::{Playlist as YtPlaylist, Track as YtTrack};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
@@ -69,6 +71,7 @@ impl Request {
 enum RequestError {
     Text(String),
     Spotify(SpotifyError),
+    Youtube(youtube::YtError),
 }
 
 impl RequestError {
@@ -76,6 +79,7 @@ impl RequestError {
         match self {
             RequestError::Text(text) => text.clone(),
             RequestError::Spotify(error) => spotify_error_text(error, cx),
+            RequestError::Youtube(error) => youtube_error_text(error, cx),
         }
     }
 }
@@ -106,6 +110,52 @@ fn spotify_error_text(error: &SpotifyError, cx: &App) -> String {
                 format!("{base} {detail}")
             }
         }
+    }
+}
+
+fn youtube_error_text(error: &youtube::YtError, cx: &App) -> String {
+    match error {
+        youtube::YtError::NotConnected => language::text(cx, "music.youtube.error.not_connected"),
+        youtube::YtError::InvalidHeaders(detail) => {
+            let base = language::text(cx, "music.youtube.error.invalid");
+            if detail.is_empty() {
+                base
+            } else {
+                format!("{base} ({detail})")
+            }
+        }
+        youtube::YtError::NoBrowserSession(_) => {
+            language::text(cx, "music.youtube.browser.login_hint")
+        }
+        youtube::YtError::Browser(detail) => {
+            let base = language::text(cx, "music.youtube.error.browser");
+            if detail.is_empty() {
+                base
+            } else {
+                format!("{base} {detail}")
+            }
+        }
+        youtube::YtError::MissingDependency(dep) => format!(
+            "{} {dep}",
+            language::text(cx, "music.youtube.error.missing")
+        ),
+        youtube::YtError::Helper(detail) => {
+            let base = language::text(cx, "music.youtube.error.helper");
+            if detail.is_empty() {
+                base
+            } else {
+                format!("{base} {detail}")
+            }
+        }
+        youtube::YtError::Player(detail) => {
+            let base = language::text(cx, "music.youtube.error.player");
+            if detail.is_empty() {
+                base
+            } else {
+                format!("{base} {detail}")
+            }
+        }
+        youtube::YtError::Timeout => language::text(cx, "music.youtube.error.timeout"),
     }
 }
 
@@ -142,6 +192,7 @@ fn run_request(
             )
             .map_err(RequestError::Spotify)
         }
+        Provider::Youtube => youtube::action(action, value).map_err(RequestError::Youtube),
     }
 }
 
@@ -174,6 +225,14 @@ fn save_provider(provider: Provider) {
     }
 }
 
+fn mood_placeholder_key(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Gentle => "music.mood.placeholder",
+        Provider::Spotify => "music.spotify.mood.placeholder",
+        Provider::Youtube => "music.youtube.mood.placeholder",
+    }
+}
+
 /// What the player is busy with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
@@ -181,6 +240,7 @@ pub enum Job {
     Composing(String),
     Searching(String),
     OpeningPlaylist(String),
+    YoutubeLibrary,
 }
 
 /// The title-bar button's look changed (installed, playing, paused).
@@ -219,6 +279,14 @@ pub struct Music {
     job_seq: u64,
     spotify_playlists: Vec<Playlist>,
     spotify_tracks: Vec<Track>,
+    youtube_connected: bool,
+    youtube_headers_input: Entity<TextareaState>,
+    youtube_busy: bool,
+    youtube_setup_open: bool,
+    youtube_manual: bool,
+    youtube_playlists: Vec<YtPlaylist>,
+    youtube_tracks: Vec<YtTrack>,
+    youtube_playlist_name: String,
     playlist_open: bool,
     spotify_list_auto: bool,
     spotify_list_live: bool,
@@ -239,16 +307,18 @@ impl Music {
         let provider = load_provider();
         let spotify_connected = spotify::connected();
         let spotify_client_configured = !spotify::client_id().is_empty();
-        let placeholder_key = if provider == Provider::Spotify {
-            "music.spotify.mood.placeholder"
-        } else {
-            "music.mood.placeholder"
-        };
+        let youtube_connected = youtube::connected();
+        let placeholder_key = mood_placeholder_key(provider);
         let mood = cx
             .new(|cx| InputState::new(window, cx).placeholder(language::text(cx, placeholder_key)));
         let client_id_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "music.spotify.client.placeholder"))
+        });
+        let youtube_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 10)
+                .placeholder(language::text(cx, "music.youtube.setup.placeholder"))
         });
         let volume = cx.new(|_| {
             SliderState::new()
@@ -312,6 +382,14 @@ impl Music {
             job_seq: 0,
             spotify_playlists: Vec::new(),
             spotify_tracks: Vec::new(),
+            youtube_connected,
+            youtube_headers_input,
+            youtube_busy: false,
+            youtube_setup_open: false,
+            youtube_manual: false,
+            youtube_playlists: Vec::new(),
+            youtube_tracks: Vec::new(),
+            youtube_playlist_name: String::new(),
             playlist_open: false,
             spotify_list_auto: false,
             spotify_list_live: false,
@@ -365,12 +443,7 @@ impl Music {
     /// A language chosen later: the mood field keeps the prompt it was made
     /// with until it is given the new one.
     fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = if self.provider == Provider::Spotify {
-            "music.spotify.mood.placeholder"
-        } else {
-            "music.mood.placeholder"
-        };
-        let placeholder = language::text(cx, key);
+        let placeholder = language::text(cx, mood_placeholder_key(self.provider));
         self.mood.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx)
         });
@@ -387,6 +460,7 @@ impl Music {
             let _ = this.update(cx, |this, cx| {
                 this.spotify_connected = spotify::connected();
                 this.spotify_client_configured = !spotify::client_id().is_empty();
+                this.youtube_connected = youtube::connected();
                 if !status.usable() && this.provider == Provider::Gentle {
                     this.state = None;
                 }
@@ -402,6 +476,7 @@ impl Music {
     pub fn available(&self) -> bool {
         self.status.as_ref().is_some_and(MusicStatus::usable)
             || self.provider == Provider::Spotify
+            || self.provider == Provider::Youtube
             || !setup::SUPPORTED
     }
 
@@ -420,12 +495,21 @@ impl Music {
         }
         self.watching = open;
         crate::features::browser::popover_open("music", open, window, cx);
+        if open
+            && self.provider == Provider::Youtube
+            && self.youtube_connected
+            && self.youtube_playlists.is_empty()
+            && self.youtube_tracks.is_empty()
+            && self.job.is_none()
+        {
+            self.load_youtube_library(cx);
+        }
         cx.emit(MusicChanged);
         cx.notify();
     }
 
-    /// Switch between Gentle Music and Spotify, saving the choice and
-    /// stopping the player being left so both never sound at once.
+    /// Switch between Gentle Music, Spotify and YouTube Music, saving the
+    /// choice and stopping the player being left so they never sound at once.
     pub fn set_provider(
         &mut self,
         provider: Provider,
@@ -456,6 +540,12 @@ impl Music {
         self.volume_touched = None;
         self.spotify_playlists.clear();
         self.spotify_tracks.clear();
+        self.youtube_playlists.clear();
+        self.youtube_tracks.clear();
+        self.youtube_playlist_name.clear();
+        self.youtube_busy = false;
+        self.youtube_setup_open = false;
+        self.youtube_manual = false;
         self.playlist_open = false;
         self.spotify_list_auto = false;
         self.spotify_list_live = false;
@@ -463,8 +553,9 @@ impl Music {
         self.spotify_now_key.clear();
         self.spotify_connected = spotify::connected();
         self.spotify_client_configured = !spotify::client_id().is_empty();
+        self.youtube_connected = youtube::connected();
         match (previous, provider) {
-            (Provider::Gentle, Provider::Spotify) => {
+            (Provider::Gentle, Provider::Spotify | Provider::Youtube) => {
                 if (self.started_here || was_playing) && setup::player().is_some() {
                     std::thread::spawn(|| {
                         let _ = run_request(Provider::Gentle, "stop", None, None, CONTROL_TIMEOUT);
@@ -472,7 +563,9 @@ impl Music {
                 }
                 self.started_here = false;
             }
-            (Provider::Spotify, Provider::Gentle) if self.spotify_connected && was_playing => {
+            (Provider::Spotify, Provider::Gentle | Provider::Youtube)
+                if self.spotify_connected && was_playing =>
+            {
                 std::thread::spawn(|| {
                     let Some(path) = spotify::token_path() else {
                         return;
@@ -486,12 +579,20 @@ impl Music {
                     );
                 });
             }
+            (Provider::Youtube, _) => {
+                std::thread::spawn(|| {
+                    let _ = youtube::stop();
+                });
+            }
             _ => {}
         }
         self.refresh_placeholder(window, cx);
         cx.emit(MusicChanged);
         cx.notify();
         self.send_status(cx);
+        if provider == Provider::Youtube && self.youtube_connected {
+            self.load_youtube_library(cx);
+        }
     }
 
     /// Open Spotify's consent page and wait for the loopback redirect,
@@ -622,6 +723,369 @@ impl Music {
         }
     }
 
+    /// Validate and save the pasted YouTube Music request headers.
+    fn save_youtube_headers(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.youtube_busy {
+            return;
+        }
+        let raw = self.youtube_headers_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.note = Some((language::text(cx, "music.youtube.error.invalid"), false));
+            cx.notify();
+            return;
+        }
+        let provider = self.provider;
+        self.youtube_busy = true;
+        self.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { youtube::setup_auth(&raw) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider {
+                    this.youtube_busy = false;
+                    return;
+                }
+                this.youtube_busy = false;
+                match result {
+                    Ok(()) => {
+                        this.youtube_headers_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.youtube_connected = true;
+                        this.youtube_setup_open = false;
+                        this.youtube_manual = false;
+                        this.note = None;
+                        let _ = youtube::stop();
+                        this.state = None;
+                        this.load_youtube_library(cx);
+                    }
+                    Err(error) => {
+                        this.youtube_connected = youtube::connected();
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_youtube_music(&mut self, cx: &mut Context<Self>) {
+        cx.open_url("https://music.youtube.com");
+    }
+
+    fn open_youtube_setup(&mut self, cx: &mut Context<Self>) {
+        if self.youtube_connected {
+            self.youtube_setup_open = true;
+            self.youtube_manual = false;
+            self.note = None;
+            cx.notify();
+        }
+    }
+
+    fn cancel_youtube_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.youtube_connected {
+            self.youtube_setup_open = false;
+            self.youtube_manual = false;
+            self.youtube_headers_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.note = None;
+            cx.notify();
+        }
+    }
+
+    fn show_youtube_manual(&mut self, cx: &mut Context<Self>) {
+        self.youtube_manual = true;
+        self.note = None;
+        cx.notify();
+    }
+
+    fn close_youtube_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.youtube_manual = false;
+        self.youtube_headers_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.note = None;
+        cx.notify();
+    }
+
+    /// Primary YouTube Music connection: read the existing YouTube session
+    /// from the browser after the user signs in. If there is no session yet,
+    /// opens music.youtube.com so the next click finds it.
+    fn connect_youtube_browser(&mut self, cx: &mut Context<Self>) {
+        if self.youtube_busy {
+            return;
+        }
+        let provider = self.provider;
+        self.youtube_busy = true;
+        self.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { youtube::setup_auth_from_browser() })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.provider != provider {
+                    this.youtube_busy = false;
+                    return;
+                }
+                this.youtube_busy = false;
+                match result {
+                    Ok(()) => {
+                        this.youtube_connected = true;
+                        this.youtube_setup_open = false;
+                        this.youtube_manual = false;
+                        this.note = None;
+                        let _ = youtube::stop();
+                        this.state = None;
+                        this.load_youtube_library(cx);
+                    }
+                    Err(youtube::YtError::NoBrowserSession(_) | youtube::YtError::Browser(_)) => {
+                        cx.open_url("https://music.youtube.com");
+                        this.note = Some((
+                            language::text(cx, "music.youtube.browser.login_hint"),
+                            false,
+                        ));
+                    }
+                    Err(error) => {
+                        this.youtube_connected = youtube::connected();
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_youtube_link(&mut self, cx: &mut Context<Self>) {
+        if self.provider != Provider::Youtube {
+            return;
+        }
+        if let Some(link) = self
+            .state
+            .as_ref()
+            .map(|state| state.link.clone())
+            .filter(|link| !link.is_empty())
+        {
+            cx.open_url(&link);
+        }
+    }
+
+    fn load_youtube_library(&mut self, cx: &mut Context<Self>) {
+        if self.provider != Provider::Youtube
+            || !self.youtube_connected
+            || self.job.is_some()
+            || self.youtube_busy
+        {
+            return;
+        }
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.job = Some(Job::YoutubeLibrary);
+        self.note = None;
+        self.youtube_playlists.clear();
+        self.youtube_tracks.clear();
+        self.youtube_playlist_name.clear();
+        self.playlist_open = false;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { youtube::playlists() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provider != Provider::Youtube || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok(playlists) => {
+                        this.youtube_playlists = playlists;
+                        if this.youtube_playlists.is_empty() {
+                            this.note = Some((
+                                language::text(cx, "music.youtube.error.no_playlists"),
+                                false,
+                            ));
+                        } else {
+                            this.note = None;
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(error, youtube::YtError::NotConnected) {
+                            this.youtube_connected = false;
+                        }
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn search_youtube_playlists(&mut self, query: String, cx: &mut Context<Self>) {
+        if !self.youtube_connected {
+            self.note = Some((
+                language::text(cx, "music.youtube.error.connect_first"),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.job.is_some() {
+            return;
+        }
+        let provider = self.provider;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.youtube_playlists.clear();
+        self.job = Some(Job::Searching(query.clone()));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { youtube::search_playlists(&query) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok(playlists) => {
+                        if playlists.is_empty() {
+                            this.note = Some((
+                                language::text(cx, "music.youtube.error.empty_search"),
+                                false,
+                            ));
+                        } else {
+                            this.youtube_playlists = playlists;
+                            this.note = None;
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(error, youtube::YtError::NotConnected) {
+                            this.youtube_connected = false;
+                        }
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn play_youtube_playlist(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        if !self.youtube_connected {
+            self.note = Some((
+                language::text(cx, "music.youtube.error.connect_first"),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+        let provider = self.provider;
+        self.youtube_playlists.clear();
+        self.playlist_open = false;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.job = Some(Job::OpeningPlaylist(name.clone()));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let detail = youtube::playlist(&id)?;
+                    let state = if detail.tracks.is_empty() {
+                        None
+                    } else {
+                        youtube::play_tracks(&detail.tracks, 0)?
+                    };
+                    Ok::<_, youtube::YtError>((detail, state))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok((detail, state)) => {
+                        this.youtube_tracks = detail.tracks;
+                        this.youtube_playlist_name = if detail.title.is_empty() {
+                            name.clone()
+                        } else {
+                            detail.title
+                        };
+                        if this.youtube_tracks.is_empty() {
+                            this.note = Some((
+                                language::text(cx, "music.youtube.error.empty_playlist"),
+                                false,
+                            ));
+                        } else {
+                            this.apply(provider, Ok(state), window, cx);
+                            this.note = None;
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(error, youtube::YtError::NotConnected) {
+                            this.youtube_connected = false;
+                        }
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn play_youtube_track(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.job.is_some() || index >= self.youtube_tracks.len() {
+            return;
+        }
+        let provider = self.provider;
+        let tracks = self.youtube_tracks.clone();
+        let track_name = tracks[index].title.clone();
+        self.playlist_open = false;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let seq = self.job_seq;
+        self.job = Some(Job::OpeningPlaylist(track_name));
+        self.note = None;
+        cx.notify();
+        self._job = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { youtube::play_tracks(&tracks, index) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.provider != provider || this.job_seq != seq {
+                    return;
+                }
+                this.job = None;
+                match result {
+                    Ok(state) => {
+                        this.apply(provider, Ok(state), window, cx);
+                        this.note = None;
+                    }
+                    Err(error) => {
+                        if matches!(error, youtube::YtError::NotConnected) {
+                            this.youtube_connected = false;
+                        }
+                        this.note = Some((youtube_error_text(&error, cx), false));
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     /// Use the existing provider workflow, never a chat prompt.
     pub fn run_command(&mut self, args: &str, cx: &mut Context<Self>) {
         match args.trim() {
@@ -638,7 +1102,9 @@ impl Music {
         if !self.available() {
             return (Duration::from_secs(5), None);
         }
-        if self.provider == Provider::Spotify && !self.spotify_connected {
+        if (self.provider == Provider::Spotify && !self.spotify_connected)
+            || (self.provider == Provider::Youtube && !self.youtube_connected)
+        {
             return (Duration::from_secs(3), None);
         }
         let wait = match self.provider {
@@ -659,6 +1125,15 @@ impl Music {
                     Duration::from_secs(3)
                 } else {
                     Duration::from_secs(5)
+                }
+            }
+            Provider::Youtube => {
+                if self.watching {
+                    Duration::from_secs(1)
+                } else if self.state.is_some() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(4)
                 }
             }
         };
@@ -683,7 +1158,9 @@ impl Music {
             Ok(Some(state)) => {
                 playing_now = true;
                 let key = format!("{}\u{1f}{}", state.name, state.genre);
-                if provider == Provider::Spotify && key != self.spotify_now_key {
+                if matches!(provider, Provider::Spotify | Provider::Youtube)
+                    && key != self.spotify_now_key
+                {
                     self.spotify_now_key = key;
                     track_changed = true;
                 }
@@ -716,6 +1193,12 @@ impl Music {
                     RequestError::Spotify(SpotifyError::Unauthorized | SpotifyError::NotConnected)
                 ) {
                     self.spotify_disconnected();
+                }
+                if matches!(
+                    &error,
+                    RequestError::Youtube(youtube::YtError::NotConnected)
+                ) {
+                    self.youtube_connected = false;
                 }
                 let note = Some((error.text(cx), false));
                 changed = self.note != note;
@@ -894,6 +1377,7 @@ impl Music {
         if self.provider == Provider::Gentle && self.started_here {
             let _ = run_request(Provider::Gentle, "stop", None, None, CONTROL_TIMEOUT);
         }
+        youtube::shutdown();
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -911,8 +1395,32 @@ impl Music {
         self.set_mood(text, cx);
     }
 
-    /// Start the player (the default lo-fi piece, or Spotify playback).
+    /// Start the player (the default lo-fi piece, Spotify playback, or the
+    /// first YouTube Music playlist).
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.provider == Provider::Youtube {
+            if !self.youtube_connected {
+                self.note = Some((
+                    language::text(cx, "music.youtube.error.connect_first"),
+                    false,
+                ));
+                cx.notify();
+                return;
+            }
+            if self.job.is_some() {
+                return;
+            }
+            if let Some(playlist) = self.youtube_playlists.first().cloned() {
+                self.play_youtube_playlist(playlist.id, playlist.title, cx);
+            } else if !self.youtube_tracks.is_empty() {
+                self.play_youtube_track(0, cx);
+            } else {
+                self.note = Some((language::text(cx, "music.youtube.pick_playlist"), false));
+                self.load_youtube_library(cx);
+                cx.notify();
+            }
+            return;
+        }
         if self.provider == Provider::Spotify && !self.spotify_connected {
             self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
             cx.notify();
@@ -921,8 +1429,20 @@ impl Music {
         self.run_job(Job::Starting, vec![Request::slow("start")], false, cx);
     }
 
-    /// Recompose to `mood` (Gentle Music) or search Spotify playlists.
+    /// Recompose to `mood` (Gentle Music) or search Spotify/YouTube playlists.
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
+        if self.provider == Provider::Youtube {
+            if !self.youtube_connected {
+                self.note = Some((
+                    language::text(cx, "music.youtube.error.connect_first"),
+                    false,
+                ));
+                cx.notify();
+                return;
+            }
+            self.search_youtube_playlists(mood, cx);
+            return;
+        }
         if self.provider == Provider::Spotify {
             if !self.spotify_connected {
                 self.note = Some((language::text(cx, "music.spotify.connect_first"), false));
