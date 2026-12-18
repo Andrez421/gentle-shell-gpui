@@ -127,13 +127,50 @@ def connect():
 
 
 
-def connect_browser():
-    """Read the user's existing browser YouTube session (on explicit click).
 
-    Uses yt-dlp's cookie database reader (Chrome/Chromium/Brave/Edge/Firefox),
-    then builds the same browser-auth headers ytmusicapi expects. Only the
-    resulting request headers and a temporary cookies file are stored,
-    owner-only; no browser password or full cookie store is kept.
+def chromium_profiles(browser):
+    """Existing profile directories with a Cookies database, newest first."""
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    roots = {
+        "chrome": [os.path.join(config, "google-chrome")],
+        "chromium": [os.path.join(config, "chromium")],
+        "brave": [os.path.join(config, "BraveSoftware", "Brave-Browser")],
+        "edge": [os.path.join(config, "microsoft-edge")],
+        "vivaldi": [os.path.join(config, "vivaldi")],
+        "opera": [os.path.join(config, "opera")],
+    }.get(browser, [])
+    found = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            if not os.path.isdir(path):
+                continue
+            candidates = [
+                os.path.join(path, "Cookies"),
+                os.path.join(path, "Network", "Cookies"),
+            ]
+            cookies = next((c for c in candidates if os.path.isfile(c)), None)
+            if cookies:
+                try:
+                    found.append((os.path.getmtime(cookies), path))
+                except OSError:
+                    pass
+    found.sort(reverse=True)
+    return [path for _, path in found]
+
+
+def connect_browser():
+    """Read the user's existing browser YouTube session (explicit click only).
+
+    Uses yt-dlp's cookie database reader. Linux Chrome/Chromium cookies are
+    often encrypted with the GNOME keyring (`v11`); yt-dlp may assume the
+    basic store on non-GNOME desktops such as Hyprland, so retry explicitly
+    with the GNOME keyring. Tries each browser profile until one has a
+    YouTube session. Only the resulting request headers and a private
+    cookies file are stored, owner-only.
     """
     try:
         from yt_dlp.cookies import extract_cookies_from_browser
@@ -159,46 +196,66 @@ def connect_browser():
     logger = QuietLogger()
     errors = []
     saw_session = False
-    for browser in ("chrome", "chromium", "brave", "edge", "firefox", "vivaldi", "opera"):
-        try:
-            jar = extract_cookies_from_browser(browser, logger=logger)
-        except FileNotFoundError:
+    keyrings = [None]
+    if sys.platform.startswith("linux"):
+        keyrings.append("GNOMEKEYRING")
+
+    for browser in ("chrome", "chromium", "brave", "edge", "vivaldi", "opera", "firefox"):
+        if browser == "firefox":
+            attempts = [(None, None)]  # (profile, keyring)
+        else:
+            profiles = chromium_profiles(browser)
+            if not profiles:
+                continue
+            attempts = [(profile, keyring) for profile in profiles for keyring in keyrings]
+        browser_had_session = False
+        for profile, keyring in attempts:
+            try:
+                kwargs = {"logger": logger}
+                if profile is not None:
+                    kwargs["profile"] = profile
+                if keyring is not None:
+                    kwargs["keyring"] = keyring
+                jar = extract_cookies_from_browser(browser, **kwargs)
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                errors.append(f"{browser}: {clean(exc)[:110]}")
+                continue
+            try:
+                cookie = jar.get_cookie_header("https://music.youtube.com") or ""
+            except Exception as exc:
+                errors.append(f"{browser}: {clean(exc)[:110]}")
+                continue
+            if not cookie or "__Secure-3PAPISID" not in cookie:
+                continue
+            browser_had_session = True
+            saw_session = True
+            try:
+                sapisid = sapisid_from_cookie(cookie)
+                authorization = get_authorization(sapisid + " https://music.youtube.com")
+                raw = (
+                    f"cookie: {cookie}\n"
+                    "x-goog-authuser: 0\n"
+                    f"authorization: {authorization}"
+                )
+                auth = json.loads(setup_browser(headers_raw=raw))
+                yt = YTMusic(auth=auth)
+                # Validate the session before writing anything to disk.
+                validate_session(yt)
+            except Exception as exc:
+                errors.append(f"{browser}: {clean(exc)[:120]}")
+                continue
+            path = auth_file()
+            if not path:
+                fail("missing auth path", code="helper")
+            write_private(path, json.dumps(auth, ensure_ascii=True, sort_keys=True) + "\n")
+            write_cookies(auth)
+            ok(browser=browser)
+            return
+        if browser_had_session:
             continue
-        except Exception as exc:
-            errors.append(f"{browser}: {clean(exc)[:110]}")
-            continue
-        try:
-            cookie = jar.get_cookie_header("https://music.youtube.com")
-        except Exception as exc:
-            errors.append(f"{browser}: {clean(exc)[:110]}")
-            continue
-        if not cookie or "__Secure-3PAPISID" not in cookie:
-            errors.append(f"{browser}: sin sesión de YouTube")
-            continue
-        saw_session = True
-        try:
-            sapisid = sapisid_from_cookie(cookie)
-            authorization = get_authorization(sapisid + " https://music.youtube.com")
-            raw = (
-                f"cookie: {cookie}\n"
-                "x-goog-authuser: 0\n"
-                f"authorization: {authorization}"
-            )
-            auth = json.loads(setup_browser(headers_raw=raw))
-            yt = YTMusic(auth=auth)
-            # Validate the session before writing anything to disk.
-            validate_session(yt)
-        except Exception as exc:
-            errors.append(f"{browser}: {clean(exc)[:120]}")
-            continue
-        path = auth_file()
-        if not path:
-            fail("missing auth path", code="helper")
-        write_private(path, json.dumps(auth, ensure_ascii=True, sort_keys=True) + "\n")
-        write_cookies(auth)
-        ok(browser=browser)
-        return
-    detail = "; ".join(errors[-2:]) if errors else "no supported browser found"
+    detail = "; ".join(errors[-2:]) if errors else "no signed-in YouTube session in supported browsers"
     if saw_session:
         fail(detail, code="browser_error")
     fail(detail, code="no_browser_session")
