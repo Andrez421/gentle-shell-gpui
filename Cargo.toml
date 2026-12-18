@@ -5,7 +5,7 @@ members = ["crates/core", "crates/pi-rpc", "crates/app", "crates/server"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.37-spotify.1"
+version = "0.1.37-spotify.2"
 edition = "2024"
 # GPUI's macros use `str::trim_prefix`, stable since 1.100.
 rust-version = "1.100"

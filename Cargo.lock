@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-core"
-version = "0.1.37-spotify.1"
+version = "0.1.37-spotify.2"
 dependencies = [
  "markdown",
  "regex",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-gpui"
-version = "0.1.37-spotify.1"
+version = "0.1.37-spotify.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-server"
-version = "0.1.37-spotify.1"
+version = "0.1.37-spotify.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6508,7 +6508,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "0.1.37-spotify.1"
+version = "0.1.37-spotify.2"
 dependencies = [
  "anyhow",
  "async-channel",
