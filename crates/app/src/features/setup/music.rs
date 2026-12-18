@@ -50,7 +50,7 @@ fn spec(samples: bool) -> String {
 }
 
 /// `<toolchain>/music`: uv, its Python, the player and uv's cache.
-fn music_dir() -> Option<PathBuf> {
+pub(crate) fn music_dir() -> Option<PathBuf> {
     toolchain_dir().map(|toolchain| toolchain.join("music"))
 }
 
@@ -263,7 +263,7 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
 /// the managed Python and the cache all inside it; no system Python, no
 /// uv.toml. Inherited `UV_*`, `PYTHON*`, `PIP_*`, `VIRTUAL_ENV` and
 /// `CONDA_PREFIX` are dropped, as Gentle Shell's installer does.
-fn uv_command(uv: &Path, music: &Path) -> Command {
+pub(crate) fn uv_command(uv: &Path, music: &Path) -> Command {
     let mut command = pi_rpc::command(uv);
     for (key, _) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_uppercase();
